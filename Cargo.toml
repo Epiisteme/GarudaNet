@@ -1,0 +1,30 @@
+[package]
+name = "garudanet"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+description = "Post-quantum secure aggregation reference stack for wireless sensor networks"
+
+[features]
+default = ["pqc"]
+pqc = ["dep:ml-kem", "dep:ml-dsa"]
+
+[dependencies]
+ascon-aead = { version = "0.6", default-features = false, features = ["alloc"] }
+ascon-hash = { version = "0.4", default-features = false, features = ["alloc", "zeroize"] }
+crc32fast = "1.5"
+ml-dsa = { version = "0.1.1", optional = true, default-features = false, features = ["getrandom", "zeroize"] }
+ml-kem = { version = "0.3.2", optional = true, default-features = false, features = ["getrandom", "zeroize"] }
+thiserror = "2"
+zeroize = { version = "1.8", features = ["derive"] }
+
+[dev-dependencies]
+hex = "0.4"
+
+[profile.release]
+lto = true
+codegen-units = 1
+overflow-checks = true
+panic = "abort"
+strip = true
