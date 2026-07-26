@@ -8,12 +8,17 @@ pub mod accumulator;
 pub mod aggregation;
 pub mod config;
 pub mod crypto;
+#[cfg(feature = "pqc")]
+pub mod demo;
 pub mod error;
 pub mod fragment;
 pub mod frame;
+pub mod join;
 pub mod persistence;
 #[cfg(feature = "pqc")]
 pub mod pqc;
+#[cfg(feature = "pqc")]
+pub mod pqc_join;
 pub mod protocol;
 pub mod shamir;
 

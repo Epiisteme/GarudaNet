@@ -1,0 +1,14 @@
+[package]
+name = "garudanet-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+description = "Allocation-free no_std protocol core for GarudaNet sensor nodes"
+
+[features]
+default = []
+zephyr = []
+riot = []
+
+[dependencies]

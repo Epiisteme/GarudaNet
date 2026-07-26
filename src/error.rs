@@ -8,6 +8,8 @@ pub enum Error {
     InvalidFrame,
     #[error("authentication failed")]
     Authentication,
+    #[error("cryptographic suite downgrade rejected")]
+    Downgrade,
     #[error("frame is stale or replayed")]
     Replay,
     #[error("threshold not met: got {got}, require {required}")]

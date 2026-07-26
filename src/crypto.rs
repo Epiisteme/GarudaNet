@@ -1,6 +1,6 @@
 use ascon_aead::{
-    AsconAead128, KeyInit,
-    aead::{Aead, Payload},
+    AsconAead128,
+    aead::{Aead, KeyInit, Payload},
 };
 use ascon_hash::{AsconHash256, AsconXof128, Digest as _, ExtendableOutput, Update, XofReader};
 use zeroize::Zeroize;
@@ -48,8 +48,9 @@ pub fn derive_key(
 }
 
 pub fn ratchet(key: &mut AeadKey, next_epoch: Epoch) {
-    let old = *key;
+    let mut old = *key;
     xof(&[&old, b"ratchet", &next_epoch.to_le_bytes()], key);
+    old.zeroize();
 }
 
 pub fn epoch_seed(seed: &Seed, label: &[u8], epoch: Epoch) -> Seed {

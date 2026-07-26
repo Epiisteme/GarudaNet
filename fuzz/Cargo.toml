@@ -1,0 +1,45 @@
+[package]
+name = "garudanet-fuzz"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+garudanet = { path = ".." }
+
+# Prevent this from interfering with workspaces
+[workspace]
+
+[[bin]]
+name = "fuzz_frame_open"
+path = "fuzz_targets/fuzz_frame_open.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_join_decode"
+path = "fuzz_targets/fuzz_join_decode.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_fragment_reassembly"
+path = "fuzz_targets/fuzz_fragment_reassembly.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_journal_recover"
+path = "fuzz_targets/fuzz_journal_recover.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_gateway_verify"
+path = "fuzz_targets/fuzz_gateway_verify.rs"
+test = false
+doc = false

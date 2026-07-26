@@ -1,11 +1,12 @@
 use std::collections::BTreeSet;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::{
     Seed,
     error::{Error, Result},
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct Share {
     pub x: u8,
     pub value: Seed,

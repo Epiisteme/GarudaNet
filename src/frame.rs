@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use crate::{
     Epoch, NodeId,
     crypto::{AeadKey, nonce, open, seal},
@@ -44,6 +46,111 @@ impl TryFrom<u8> for MessageType {
             0xE => Self::Management,
             _ => return Err(Error::InvalidFrame),
         })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManagementPayload {
+    RevocationList {
+        epoch: Epoch,
+        revoked_ids: Vec<NodeId>,
+        max_crl_size: u16,
+        valid_until: Epoch,
+    },
+    RekeyAnnouncement {
+        new_epoch: Epoch,
+        new_key_generation: u32,
+    },
+    OfflineSensorPolicy {
+        epoch: Epoch,
+        max_offline_epochs: u16,
+        action: OfflineAction,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum OfflineAction {
+    ForceRejoin = 1,
+    Decommission = 2,
+}
+
+impl ManagementPayload {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        match self {
+            Self::RevocationList { epoch, revoked_ids, max_crl_size, valid_until } => {
+                out.push(0x01);
+                out.extend_from_slice(&epoch.to_le_bytes());
+                out.extend_from_slice(&max_crl_size.to_le_bytes());
+                out.extend_from_slice(&valid_until.to_le_bytes());
+                out.push(revoked_ids.len() as u8);
+                for id in revoked_ids {
+                    out.extend_from_slice(&id.to_le_bytes());
+                }
+            }
+            Self::RekeyAnnouncement { new_epoch, new_key_generation } => {
+                out.push(0x02);
+                out.extend_from_slice(&new_epoch.to_le_bytes());
+                out.extend_from_slice(&new_key_generation.to_le_bytes());
+            }
+            Self::OfflineSensorPolicy { epoch, max_offline_epochs, action } => {
+                out.push(0x03);
+                out.extend_from_slice(&epoch.to_le_bytes());
+                out.extend_from_slice(&max_offline_epochs.to_le_bytes());
+                out.push(*action as u8);
+            }
+        }
+        out
+    }
+
+    pub fn decode(input: &[u8]) -> Result<Self> {
+        let Some((&kind, rest)) = input.split_first() else {
+            return Err(Error::InvalidFrame);
+        };
+        match kind {
+            0x01 => {
+                if rest.len() < 10 {
+                    return Err(Error::InvalidFrame);
+                }
+                let epoch = u32::from_le_bytes(rest[0..4].try_into().unwrap());
+                let max_crl_size = u16::from_le_bytes(rest[4..6].try_into().unwrap());
+                let valid_until = u32::from_le_bytes(rest[6..10].try_into().unwrap());
+                let count = *rest.get(10).ok_or(Error::InvalidFrame)? as usize;
+                let mut revoked_ids = Vec::with_capacity(count);
+                let mut offset = 11;
+                for _ in 0..count {
+                    if offset + 2 > rest.len() {
+                        return Err(Error::InvalidFrame);
+                    }
+                    revoked_ids.push(u16::from_le_bytes(rest[offset..offset + 2].try_into().unwrap()));
+                    offset += 2;
+                }
+                Ok(Self::RevocationList { epoch, revoked_ids, max_crl_size, valid_until })
+            }
+            0x02 => {
+                if rest.len() < 8 {
+                    return Err(Error::InvalidFrame);
+                }
+                let new_epoch = u32::from_le_bytes(rest[0..4].try_into().unwrap());
+                let new_key_generation = u32::from_le_bytes(rest[4..8].try_into().unwrap());
+                Ok(Self::RekeyAnnouncement { new_epoch, new_key_generation })
+            }
+            0x03 => {
+                if rest.len() < 7 {
+                    return Err(Error::InvalidFrame);
+                }
+                let epoch = u32::from_le_bytes(rest[0..4].try_into().unwrap());
+                let max_offline_epochs = u16::from_le_bytes(rest[4..6].try_into().unwrap());
+                let action = match rest[6] {
+                    1 => OfflineAction::ForceRejoin,
+                    2 => OfflineAction::Decommission,
+                    _ => return Err(Error::InvalidFrame),
+                };
+                Ok(Self::OfflineSensorPolicy { epoch, max_offline_epochs, action })
+            }
+            _ => Err(Error::InvalidFrame),
+        }
     }
 }
 
@@ -118,16 +225,22 @@ pub fn open_frame(frame: &[u8], direction: u8, key: &AeadKey) -> Result<(Header,
     Ok((header, plaintext))
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct ReplayWindow {
-    epoch: Option<Epoch>,
+#[derive(Debug, Clone, Copy, Default)]
+struct EpochWindow {
     highest: u32,
     bitmap: u64,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ReplayWindow {
+    epochs: BTreeMap<Epoch, EpochWindow>,
+}
+
 impl ReplayWindow {
-    pub fn accept(
-        &mut self,
+    /// Performs a cheap, non-mutating replay check on unauthenticated header
+    /// fields. Call `commit` only after the frame's AEAD tag has verified.
+    pub fn precheck(
+        &self,
         current_epoch: Epoch,
         received_epoch: Epoch,
         sequence: u32,
@@ -135,28 +248,63 @@ impl ReplayWindow {
         if received_epoch > current_epoch || current_epoch.saturating_sub(received_epoch) > 1 {
             return Err(Error::Replay);
         }
-        if self.epoch != Some(received_epoch) {
-            self.epoch = Some(received_epoch);
-            self.highest = sequence;
-            self.bitmap = 1;
+        let Some(window) = self.epochs.get(&received_epoch) else {
+            return Ok(());
+        };
+        if sequence > window.highest {
             return Ok(());
         }
-        if sequence > self.highest {
-            let shift = sequence - self.highest;
-            self.bitmap = if shift >= 64 {
-                1
-            } else {
-                (self.bitmap << shift) | 1
-            };
-            self.highest = sequence;
-            return Ok(());
-        }
-        let age = self.highest - sequence;
-        if age >= 64 || self.bitmap & (1_u64 << age) != 0 {
+        let age = window.highest - sequence;
+        if age >= 64 || window.bitmap & (1_u64 << age) != 0 {
             return Err(Error::Replay);
         }
-        self.bitmap |= 1_u64 << age;
         Ok(())
+    }
+
+    /// Commits an authenticated sequence number to the replay bitmap.
+    pub fn commit(
+        &mut self,
+        current_epoch: Epoch,
+        received_epoch: Epoch,
+        sequence: u32,
+    ) -> Result<()> {
+        self.precheck(current_epoch, received_epoch, sequence)?;
+        self.epochs
+            .retain(|epoch, _| current_epoch.saturating_sub(*epoch) <= 1);
+        let Some(window) = self.epochs.get_mut(&received_epoch) else {
+            self.epochs.insert(
+                received_epoch,
+                EpochWindow {
+                    highest: sequence,
+                    bitmap: 1,
+                },
+            );
+            return Ok(());
+        };
+        if sequence > window.highest {
+            let shift = sequence - window.highest;
+            window.bitmap = if shift >= 64 {
+                1
+            } else {
+                (window.bitmap << shift) | 1
+            };
+            window.highest = sequence;
+            return Ok(());
+        }
+        let age = window.highest - sequence;
+        window.bitmap |= 1_u64 << age;
+        Ok(())
+    }
+
+    /// Compatibility helper for already-authenticated messages. Receive paths
+    /// processing raw frames should use `precheck` -> AEAD open -> `commit`.
+    pub fn accept(
+        &mut self,
+        current_epoch: Epoch,
+        received_epoch: Epoch,
+        sequence: u32,
+    ) -> Result<()> {
+        self.commit(current_epoch, received_epoch, sequence)
     }
 }
 
@@ -170,5 +318,42 @@ mod tests {
         w.accept(4, 4, 12).unwrap();
         w.accept(4, 4, 11).unwrap();
         assert_eq!(w.accept(4, 4, 11), Err(Error::Replay));
+    }
+
+    #[test]
+    fn switching_epochs_does_not_reset_previous_epoch_replay_state() {
+        let mut w = ReplayWindow::default();
+        w.accept(4, 3, 8).unwrap();
+        w.accept(4, 4, 1).unwrap();
+        assert_eq!(w.accept(4, 3, 8), Err(Error::Replay));
+        assert_eq!(w.accept(5, 3, 9), Err(Error::Replay));
+    }
+
+    #[test]
+    fn unauthenticated_precheck_cannot_poison_replay_state() {
+        let mut w = ReplayWindow::default();
+        w.precheck(4, 4, 1_000_000).unwrap();
+        // The forged frame fails authentication, so no commit occurs.
+        w.precheck(4, 4, 1).unwrap();
+        w.commit(4, 4, 1).unwrap();
+        assert_eq!(w.precheck(4, 4, 1), Err(Error::Replay));
+    }
+
+    #[test]
+    fn aead_fail_means_no_replay_commit() {
+        let key = [7; 16];
+        let wrong_key = [8; 16];
+        let n = nonce(1, 42, 0, 3, 9);
+        let ct = seal(&key, &n, b"header", b"payload").unwrap();
+        // Opening with wrong key fails authentication.
+        assert_eq!(open(&wrong_key, &n, b"header", &ct), Err(Error::Authentication));
+        // Replay window must NOT have committed the sequence number.
+        let mut w = ReplayWindow::default();
+        w.precheck(3, 3, 9).unwrap();
+        assert!(open(&wrong_key, &n, b"header", &ct).is_err());
+        // No commit because AEAD failed.
+        w.commit(3, 3, 9).unwrap();
+        // With the correct key, the honest frame is still accepted.
+        assert_eq!(open(&key, &n, b"header", &ct).unwrap(), b"payload");
     }
 }

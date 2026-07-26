@@ -7,6 +7,7 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Leaf {
     pub node: NodeId,
+    pub commitment: Digest,
     pub digest: Digest,
 }
 
@@ -21,7 +22,17 @@ pub struct Witness {
     pub epoch: Epoch,
     pub node: NodeId,
     pub commitment: Digest,
+    pub leaf_index: usize,
+    pub leaf_count: usize,
     pub path: Vec<WitnessStep>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NonMembershipWitness {
+    pub epoch: Epoch,
+    pub queried_node: NodeId,
+    pub lower: Option<Witness>,
+    pub upper: Option<Witness>,
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +72,7 @@ impl EpochAccumulator {
             .iter()
             .map(|(node, c)| Leaf {
                 node: *node,
+                commitment: *c,
                 digest: leaf_digest(epoch, *node, c),
             })
             .collect();
@@ -108,6 +120,7 @@ impl EpochAccumulator {
             .iter()
             .position(|leaf| leaf.node == node)
             .ok_or(Error::RosterMismatch)?;
+        let leaf_index = index;
         if self.leaves[index].digest != leaf_digest(self.epoch, node, &commitment) {
             return Err(Error::Integrity);
         }
@@ -126,21 +139,101 @@ impl EpochAccumulator {
             epoch: self.epoch,
             node,
             commitment,
+            leaf_index,
+            leaf_count: self.leaves.len(),
             path,
         })
+    }
+
+    pub fn non_membership_witness(&self, queried_node: NodeId) -> Result<NonMembershipWitness> {
+        if self.leaves.iter().any(|leaf| leaf.node == queried_node) {
+            return Err(Error::DuplicateId);
+        }
+        let insertion = self.leaves.partition_point(|leaf| leaf.node < queried_node);
+        let lower = insertion.checked_sub(1).map(|index| {
+            let leaf = &self.leaves[index];
+            self.witness_for_leaf(index, leaf)
+        });
+        let upper = self
+            .leaves
+            .get(insertion)
+            .map(|leaf| self.witness_for_leaf(insertion, leaf));
+        Ok(NonMembershipWitness {
+            epoch: self.epoch,
+            queried_node,
+            lower,
+            upper,
+        })
+    }
+
+    fn witness_for_leaf(&self, index: usize, leaf: &Leaf) -> Witness {
+        let witness = self
+            .witness(leaf.node, leaf.commitment)
+            .expect("stored accumulator leaf is internally consistent");
+        debug_assert_eq!(witness.leaf_index, index);
+        witness
     }
 }
 
 pub fn verify_witness(witness: &Witness, expected_root: &Digest) -> bool {
-    let mut value = leaf_digest(witness.epoch, witness.node, &witness.commitment);
-    for step in &witness.path {
-        value = if step.sibling_on_left {
-            parent(&step.sibling, &value)
-        } else {
-            parent(&value, &step.sibling)
-        };
+    if witness.leaf_count == 0 || witness.leaf_index >= witness.leaf_count {
+        return false;
     }
-    &value == expected_root
+    let mut value = leaf_digest(witness.epoch, witness.node, &witness.commitment);
+    let mut index = witness.leaf_index;
+    let mut width = witness.leaf_count;
+    let mut steps = witness.path.iter();
+    while width > 1 {
+        let has_sibling = if index % 2 == 0 {
+            index + 1 < width
+        } else {
+            true
+        };
+        if has_sibling {
+            let Some(step) = steps.next() else {
+                return false;
+            };
+            if step.sibling_on_left != (index % 2 == 1) {
+                return false;
+            }
+            value = if step.sibling_on_left {
+                parent(&step.sibling, &value)
+            } else {
+                parent(&value, &step.sibling)
+            };
+        }
+        index /= 2;
+        width = width.div_ceil(2);
+    }
+    steps.next().is_none() && &value == expected_root
+}
+
+pub fn verify_non_membership(witness: &NonMembershipWitness, expected_root: &Digest) -> bool {
+    if witness.lower.is_none() && witness.upper.is_none() {
+        return false;
+    }
+    let valid_boundary = |boundary: &Witness| {
+        boundary.epoch == witness.epoch && verify_witness(boundary, expected_root)
+    };
+    if witness
+        .lower
+        .as_ref()
+        .is_some_and(|lower| !valid_boundary(lower) || lower.node >= witness.queried_node)
+        || witness
+            .upper
+            .as_ref()
+            .is_some_and(|upper| !valid_boundary(upper) || upper.node <= witness.queried_node)
+    {
+        return false;
+    }
+    match (&witness.lower, &witness.upper) {
+        (Some(lower), Some(upper)) => {
+            lower.leaf_count == upper.leaf_count && lower.leaf_index + 1 == upper.leaf_index
+        }
+        (None, Some(upper)) => upper.leaf_index == 0,
+        (Some(lower), None) => lower.leaf_index + 1 == lower.leaf_count,
+        (None, None) => false,
+    }
 }
 
 #[cfg(test)]
@@ -156,5 +249,18 @@ mod tests {
         let mut tampered = witness.clone();
         tampered.commitment[0] ^= 1;
         assert!(!verify_witness(&tampered, &acc.root));
+    }
+
+    #[test]
+    fn adjacency_proof_verifies_non_membership() {
+        let acc =
+            EpochAccumulator::build(9, [0; 32], vec![(1, [1; 32]), (3, [3; 32]), (7, [7; 32])])
+                .unwrap();
+        let proof = acc.non_membership_witness(5).unwrap();
+        assert!(verify_non_membership(&proof, &acc.root));
+        let before = acc.non_membership_witness(0).unwrap();
+        assert!(verify_non_membership(&before, &acc.root));
+        let after = acc.non_membership_witness(8).unwrap();
+        assert!(verify_non_membership(&after, &acc.root));
     }
 }

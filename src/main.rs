@@ -1,11 +1,7 @@
-use std::collections::BTreeMap;
+#[cfg(feature = "pqc")]
+use garudanet::Seed;
 
-use garudanet::{
-    Seed,
-    aggregation::MaskingNode,
-    protocol::{Aggregator, verify_attestation},
-};
-
+#[cfg(feature = "pqc")]
 fn seed(value: u8) -> Seed {
     [value; 32]
 }
@@ -13,8 +9,15 @@ fn seed(value: u8) -> Seed {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "pqc")]
     {
-        use garudanet::pqc::{MlDsa44Identity, ml_kem_512_roundtrip};
+        use std::collections::BTreeMap;
+
+        use garudanet::pqc::{MlDsa44Identity, MlDsa65Identity, ml_kem_512_roundtrip};
+        use garudanet::{
+            aggregation::MaskingNode,
+            protocol::{Aggregator, GatewayPolicy},
+        };
         assert!(ml_kem_512_roundtrip());
+        let _pa_signer = MlDsa65Identity::generate();
         let signer = MlDsa44Identity::generate();
         let verifier = signer.verifier();
 
@@ -59,10 +62,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         aggregator.submit(n1.mask(1, &[10, 20]))?;
         aggregator.submit(n2.mask(1, &[30, 40]))?;
         aggregator.submit(n3.mask(1, &[50, 60]))?;
-        aggregator.freeze_roster()?;
+        aggregator.freeze_roster(&signer)?;
         let self_seeds = BTreeMap::from([(1, seed(1)), (2, seed(2)), (3, seed(3))]);
         let (attestation, _) = aggregator.finalize(&self_seeds, &BTreeMap::new(), &signer)?;
-        verify_attestation(&attestation, &[0; 32], &verifier)?;
+        let mut gateway = GatewayPolicy::new(1..=3, 2, 2, 0, [0; 32])?;
+        gateway.verify_and_advance(&attestation, &verifier)?;
         println!(
             "epoch={} aggregate={:?} survivors={:#x}",
             attestation.epoch, attestation.aggregate, attestation.survivor_bitmap

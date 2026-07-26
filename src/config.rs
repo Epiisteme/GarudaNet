@@ -67,6 +67,32 @@ impl ClusterConfig {
         out[10..12].copy_from_slice(&self.max_quantized.to_le_bytes());
         out
     }
+
+    pub fn decode(input: &[u8]) -> Result<Self> {
+        if input.len() != 12 {
+            return Err(Error::InvalidFrame);
+        }
+        let config = Self {
+            cluster_id: input[0],
+            members: input[1],
+            threshold: input[2],
+            dimensions: input[3],
+            epoch_seconds: u16::from_le_bytes(input[4..6].try_into().unwrap()),
+            rekey_epochs: u32::from_le_bytes(input[6..10].try_into().unwrap()),
+            max_quantized: u16::from_le_bytes(input[10..12].try_into().unwrap()),
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Affine 16-bit quantisation from design section 8.4.
+    pub fn quantize(&self, value: f64, minimum: f64, step: f64) -> Result<u16> {
+        if !value.is_finite() || !minimum.is_finite() || !step.is_finite() || step <= 0.0 {
+            return Err(Error::InvalidConfig("invalid quantization parameters"));
+        }
+        let scaled = ((value - minimum) / step).round();
+        Ok(scaled.clamp(0.0, f64::from(self.max_quantized)) as u16)
+    }
 }
 
 #[cfg(test)]
@@ -85,5 +111,13 @@ mod tests {
             ..Default::default()
         };
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn quantization_clamps_untrusted_inputs() {
+        let config = ClusterConfig::default();
+        assert_eq!(config.quantize(-20.0, 0.0, 0.5).unwrap(), 0);
+        assert_eq!(config.quantize(10.0, 0.0, 0.5).unwrap(), 20);
+        assert_eq!(config.quantize(1.0e9, 0.0, 0.5).unwrap(), u16::MAX);
     }
 }

@@ -1,0 +1,57 @@
+schema_version = 2
+reviewed_on = "2026-07-26"
+profile_id = "EPICWSN-v1-suite-0x01"
+
+[standards.fips_203]
+identifier = "FIPS 203"
+title = "Module-Lattice-Based Key-Encapsulation Mechanism Standard"
+published = "2024-08-13"
+algorithm = "ML-KEM-512"
+errata_status = "NIST lists pending errata and potential updates; check the current NIST errata before reproducing or certifying results."
+url = "https://csrc.nist.gov/pubs/fips/203/final"
+
+[standards.fips_204]
+identifier = "FIPS 204"
+title = "Module-Lattice-Based Digital Signature Standard"
+published = "2024-08-13"
+algorithm = "ML-DSA-44 (sensor), ML-DSA-65 (PA/gateway)"
+errata_status = "NIST lists pending errata and potential updates; check the current NIST errata before reproducing or certifying results."
+url = "https://csrc.nist.gov/pubs/fips/204/final"
+
+[standards.sp_800_227]
+identifier = "NIST SP 800-227"
+title = "Recommendations for Key-Encapsulation Mechanisms"
+published = "2025-09-18"
+url = "https://csrc.nist.gov/pubs/sp/800/227/final"
+
+[implementations]
+ml_kem_crate = "RustCrypto ml-kem 0.3.2"
+ml_dsa_crate = "RustCrypto ml-dsa 0.1.1"
+assurance = "Host reference only; these dependencies are not claimed as independently audited or FIPS validated."
+
+[production_binding]
+pqm4_repository = "https://github.com/mupq/pqm4"
+pqm4_commit = "PINNED_COMMIT"  # Set to the actual commit hash before release
+compiler = "arm-none-eabi-gcc"
+compiler_version = "13.2.1"         # Verified with pqm4 evidence run
+compiler_flags = "-Os -mcpu=cortex-m4 -mthumb -mfloat-abi=soft"
+target_board = "nucleo-l4r5zi"
+target_mcu = "STM32L4R5ZI"
+pqclean_commit = "PINNED_PQCLEAN_COMMIT"  # Set to the actual PQClean commit
+pqclean_repository = "https://github.com/PQClean/PQClean"
+
+[test_vectors]
+source = "RustCrypto dependency test suites plus GarudaNet randomized wire-level interoperability and negative tests"
+external_acvp_vectors = "not vendored"
+acvp_ml_kem_512_vectors = "PINNED_ACVP_ML_KEM_512"    # NIST ACVP KAT set checksum
+acvp_ml_dsa_44_vectors = "PINNED_ACVP_ML_DSA_44"       # NIST ACVP KAT set checksum
+acvp_ml_dsa_65_vectors = "PINNED_ACVP_ML_DSA_65"       # NIST ACVP KAT set checksum
+acvp_ascon_aead_vectors = "PINNED_ACVP_ASCON_AEAD"     # Ascon ACVP/CAESAR KAT set checksum
+acvp_ascon_hash_vectors = "PINNED_ACVP_ASCON_HASH"     # Ascon ACVP/CAESAR KAT set checksum
+policy = "Before publication or certification, pin each NIST ACVP/KAT corpus version, archive its checksum, and run it against the host implementation and the embedded pqm4/PQClean binding."
+
+[ci]
+host_test_command = "cargo test --all-features --offline"
+board_test_command = "scripts/run-pqm4.sh"
+fuzz_test_command = "cargo fuzz run --all-features --offline -j 4 -- -max_total_time=300"
+kat_comparison_job = "CI job compares host KAT output vs board KAT output for every pinned scheme."
