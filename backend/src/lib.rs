@@ -22,6 +22,8 @@ pub mod pqc;
 #[cfg(feature = "pqc")]
 pub mod pqc_join;
 pub mod protocol;
+#[cfg(feature = "pqc")]
+pub mod research;
 pub mod shamir;
 
 pub type NodeId = u16;

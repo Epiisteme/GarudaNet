@@ -35,3 +35,8 @@ tower = { version = "0.5", features = ["util"] }
 name = "garudanet-api"
 path = "src/bin/garudanet-api.rs"
 required-features = ["pqc"]
+
+[[bin]]
+name = "garudanet-bench"
+path = "src/bin/garudanet-bench.rs"
+required-features = ["pqc"]

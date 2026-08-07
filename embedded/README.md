@@ -6,7 +6,9 @@ per fragment, and 128 bytes per radio frame. The crate contains no allocator,
 filesystem, `Vec`, or map dependency.
 
 The application supplies implementations of `Radio`, `RawEntropy`,
-`AtomicSlots`, `MonotonicStorage`, and `ProtectedKeyStore`. Key operations use
+`AtomicSlots`, `MonotonicStorage`, `ProtectedKeyStore`,
+`SecureDebugLifecycle`, `FaultMonitor`, `RemoteAttestor`, and `TraceTrigger`.
+Key operations use
 opaque handles so an MPU/TrustZone service or secure element never returns root
 or epoch keys to unprivileged protocol memory. `HealthTestedTrng` applies
 continuous repetition and adaptive bit-count tests before entropy is consumed.
@@ -44,3 +46,9 @@ rail. Use a Joulescope/Otii/PPK2 or a shunt plus synchronized GPIO trigger;
 report idle-subtracted microjoules, voltage, sample rate, temperature, and at
 least 100 keygen/encap/decap/sign/verify trials. Map results into
 `ResourceMeasurement` and report median, p5, p95, and worst case.
+
+`SecureDebugLifecycle` must be checked before secrets are provisioned.
+`FaultMonitor` consumes clock/voltage/brownout and redundant-control alarms;
+`RemoteAttestor` signs a boot/configuration/protocol-state digest; and
+`TraceTrigger` synchronizes TVLA and energy acquisition. These are executable
+port contracts, not evidence that a particular board implements them correctly.

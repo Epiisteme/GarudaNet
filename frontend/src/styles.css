@@ -234,6 +234,23 @@ fieldset input:focus { border-color: rgba(73,228,157,.5); box-shadow: 0 0 0 2px 
 .embedded-line { margin: 0 19px 18px; padding: 10px 12px; display: flex; justify-content: space-between; border-radius: 7px; background: rgba(166,140,255,.05); color: #a895df; font-size: 8px; }
 .embedded-line b { font-weight: 500; color: #746b91; }
 
+.research-panel { grid-column: 1 / -1; }
+.benchmark-button { padding: 9px 13px; border: 1px solid rgba(73,228,157,.3); border-radius: 7px; background: rgba(73,228,157,.08); color: var(--green-bright); font-size: 9px; font-weight: 750; cursor: pointer; }
+.benchmark-button:disabled { cursor: wait; opacity: .55; }
+.research-summary { padding: 18px 20px; display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+.research-summary span { padding: 13px; border: 1px solid var(--line); border-radius: 8px; background: rgba(255,255,255,.012); }
+.research-summary small { display: block; margin-bottom: 7px; color: var(--muted-2); font-size: 7px; letter-spacing: 1px; }
+.research-summary strong { color: #c9f4df; font: 700 17px ui-monospace, monospace; }
+.scale-table { margin: 0 20px 18px; border: 1px solid var(--line); border-radius: 9px; overflow: hidden; font: 9px ui-monospace, monospace; }
+.scale-table > div { min-height: 38px; padding: 0 13px; display: grid; grid-template-columns: .7fr .8fr 1fr 1fr .8fr; align-items: center; border-bottom: 1px solid var(--line); }
+.scale-table > div:last-child { border-bottom: 0; }
+.scale-table > div:first-child { color: var(--muted-2); background: rgba(255,255,255,.02); font-size: 7px; letter-spacing: .6px; text-transform: uppercase; }
+.evidence-pass { color: var(--green); }.evidence-fail { color: #ff8b8b; }
+.evidence-boundaries { padding: 0 20px 20px; display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.evidence-boundaries article { padding: 13px; border: 1px solid rgba(246,201,103,.14); border-radius: 8px; background: rgba(246,201,103,.025); }
+.evidence-boundaries strong { color: #d0b874; font-size: 9px; }
+.evidence-boundaries p { margin: 6px 0 0; color: var(--muted-2); font-size: 8px; line-height: 1.55; }
+
 @media (max-width: 1150px) {
   .metrics { grid-template-columns: 1fr 1fr; }
   .metrics article:nth-child(2) { border-right: 0; }
@@ -270,6 +287,7 @@ fieldset input:focus { border-color: rgba(73,228,157,.5); box-shadow: 0 0 0 2px 
   .topology-footer b { order: 3; width: 100%; margin-left: 0; }
   .topology-pages { margin-left: auto; }
   .connection { display: none; }
+  .research-summary { grid-template-columns: 1fr 1fr; }
 }
 
 @media (max-width: 520px) {
@@ -283,6 +301,7 @@ fieldset input:focus { border-color: rgba(73,228,157,.5); box-shadow: 0 0 0 2px 
   .bar-chart { width: 100%; }
   .history-list article { grid-template-columns: 25px 1fr auto; }
   .history-list time { display: none; }
+  .evidence-boundaries { grid-template-columns: 1fr; }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -30,6 +30,7 @@ aggregation, an Axum/Tokio gateway, and an interactive operations console.
 | Revocation & rejoin | Epoch-scoped revocation list distribution, max CRL size, offline-sensor policy, make-before-break rekey wired to management message profile (ManagementPayload) |
 | Threat model | Documented in `security/threat-model.md` — assets (A1–A12), adversaries (ADV-1–ADV-6), explicit non-goals (NG-1–NG-6), and claim→assumption mapping |
 | Fuzz testing | Structure-aware fuzz targets: frame open, join decode, fragment reassembly, journal recover, gateway verify; property test for "AEAD fail ⇒ no replay commit" |
+| Doctoral research profile | Attested private bounds, full-vector manifests, robust private-shard aggregation, fresh-secret group ratchet, unified crash recovery, authenticated adaptive policy, canonical CBOR/CoAP protected objects, TVLA analysis and an executable 5/16/32/64-node benchmark |
 
 The default parameter profile is `n=32`, `t=22`, `d=4`, `R=2^32`, a
 300-second epoch, and a 1024-epoch rekey interval. Configuration validation
@@ -46,6 +47,7 @@ cargo run -p garudanet --release --offline --bin garudanet
 cargo test -p garudanet-core --all-features --offline
 cargo check -p garudanet-core --all-features --offline
 npm --prefix frontend run build
+scripts/run-research-benchmark.sh
 ```
 
 The demo executes a real ML-KEM-512 round trip and ML-DSA-44 signed aggregate,
@@ -107,6 +109,9 @@ code-size evidence.
 | Hardware RoT evidence pack | `security/hardware-rot-evidence.md` |
 | Operational limits | `security/operational-limits.md` |
 | Formal/symbolic analysis plan | `security/formal-analysis.md` |
+| Executable Tamarin model | `security/model/garudanet.spthy` |
+| Malicious SecAgg security note | `security/secagg-security-note.md` |
+| Research hypotheses and matrix | `RESEARCH_PROTOCOL.md` |
 | Side-channel baseline | `security/side-channel-baseline.md` |
 | External review checklist | `security/external-review-checklist.md` |
 | Scalability analysis | `security/scalability-analysis.md` |
@@ -138,6 +143,20 @@ Primary API endpoints:
 | GET | `/api/v1/config` | Normative profile and embedded limits |
 | GET | `/api/v1/runs` | Bounded secure-transaction history |
 | POST | `/api/v1/demo/run` | Execute the real PQC/Ascon two-node transaction |
+| GET | `/api/v1/research/benchmark` | Read the latest in-process research evidence |
+| POST | `/api/v1/research/benchmark` | Execute security cases and 5/16/32/64 scale matrix |
+
+The standalone benchmark is the durable evidence path:
+
+```sh
+scripts/run-research-benchmark.sh
+scripts/run-formal-analysis.sh
+python3 scripts/tvla-analyze.py physical-traces.csv --output artifacts/tvla/report.json
+```
+
+The host report deliberately leaves Cortex-M4/M33 cycles, flash, stack,
+calibrated energy, RF delivery and physical TVLA fields unset. Populate those
+only through the pinned pqm4 and board-instrumentation procedures.
 
 ## Deployment boundary
 

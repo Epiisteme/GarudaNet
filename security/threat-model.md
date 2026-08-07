@@ -45,10 +45,10 @@ Version: 1.0
 | --- | --- | --- |
 | NG-1 | Malicious reading integrity: the protocol does not guarantee that a sensor reports ground truth. Range checks and commit-and-prove are mitigations but cannot prevent a sensor from reporting a fabricated reading consistent with the protocol. | Physical sensing is outside the protocol boundary. |
 | NG-2 | Availability under persistent radio jamming. | Jamming is a PHY-layer problem; protocol can detect and report but not prevent. |
-| NG-3 | Forward secrecy of session keys after long-term key compromise. | Post-quantum KEM provides no PFS; rekey interval bounds exposure. |
+| NG-3 | Retrospective secrecy of an already-compromised epoch key. | The fresh-secret ratchet protects future epochs after recovery but cannot make plaintext exposed during compromise secret again. |
 | NG-4 | Anonymity / unlinkability of sensor identities. | Device certificates are presented in the clear during join. |
 | NG-5 | Resistance to traffic analysis. | Frame sizes, timing, and radio signatures leak topology and epoch state. |
-| NG-6 | Formal verification of the full implementation (as opposed to the symbolic protocol model). | Tamarin/ProVerif model covers the protocol; implementation verification is a future goal. |
+| NG-6 | Formal verification of the full Rust implementation (as opposed to the symbolic protocol model). | The executable Tamarin model abstracts implementation, arithmetic and hardware semantics; refinement verification remains future work. |
 
 ## Claim-to-Assumption Mapping
 

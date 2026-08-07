@@ -1,4 +1,9 @@
-# Formal / Symbolic Analysis Plan
+# Formal / Symbolic Analysis Status
+
+An executable symbolic model now lives at `security/model/garudanet.spthy`.
+Reproduce it with `scripts/run-formal-analysis.sh`. Machine-checked results are
+not claimed until the pinned Tamarin output is archived under
+`artifacts/formal/` and externally reviewed.
 
 ## Protocol Model — Tamarin / ProVerif
 
@@ -35,10 +40,15 @@ Model the authenticated join, rekey, and confirmation sub-protocols
   is a PRF and the XOR/arithmetic mask is a one-time pad.
 
 ## Tool
-- Tamarin prover or ProVerif rules: `security/model/join.spthy`
+- Tamarin prover rules: `security/model/garudanet.spthy`
 - Expected verification time: < 1 hour on a workstation.
 
 ## Deliverable
 - Machine-checked Tamarin/ProVerif lemma for each property.
 - README in `security/model/` with instructions to reproduce.
 - UC-style security note in `security/secagg-security-note.md`.
+
+The supplied model covers mutual agreement, fixed-suite acceptance,
+single-use sequence acceptance, crash-before-commit recovery and
+post-compromise fresh-secret rekeying. Full Rust refinement, arithmetic masking
+and secure-hardware semantics remain outside the symbolic abstraction.

@@ -1,0 +1,102 @@
+theory GarudaNet
+begin
+
+builtins: hashing, symmetric-encryption, signing
+
+functions: kdf/3
+
+/* Abstract symbolic model of the concrete M1-M4 join, authenticated policy,
+ * atomic epoch transition and post-compromise fresh-secret recovery. */
+
+rule ProvisionNode:
+  [ Fr(~nsk) ]
+  --[ ProvisionedNode($N) ]->
+  [ !NodeCredential($N, ~nsk), Out(pk(~nsk)) ]
+
+rule ProvisionGateway:
+  [ Fr(~gsk) ]
+  --[ ProvisionedGateway($G) ]->
+  [ !GatewayCredential($G, ~gsk), Out(pk(~gsk)) ]
+
+rule AuthenticatedJoin:
+  [ !NodeCredential($N, nsk), !GatewayCredential($G, gsk),
+    Fr(~kem), Fr(~transcript) ]
+  --[ Running($N, $G, kdf(~kem, ~transcript, 'suite_0001')),
+      SuiteAccepted($N, $G, 'suite_0001') ]->
+  [ Pending($N, $G, kdf(~kem, ~transcript, 'suite_0001'), ~transcript),
+    Out(<$N, $G, ~transcript, sign(~transcript, nsk),
+         sign(~transcript, gsk)>) ]
+
+rule MutualConfirmation:
+  [ Pending($N, $G, key, transcript) ]
+  --[ Commit($N, $G, key), Secret(key),
+      Agreement($N, $G, transcript) ]->
+  [ Session($N, $G, key),
+    Out(senc(<'finished', transcript>, key)) ]
+
+rule UseSequenceOnce:
+  [ Session($N, $G, key), Fr(~sequence) ]
+  --[ AcceptedFrame($N, $G, key, ~sequence) ]->
+  [ Session($N, $G, key), Consumed($N, $G, ~sequence),
+    Out(senc(<~sequence, 'reading'>, key)) ]
+
+rule RejectReplay:
+  [ Session($N, $G, key), Consumed($N, $G, sequence),
+    In(senc(<sequence, payload>, key)) ]
+  --[ ReplayRejected($N, $G, sequence) ]->
+  [ Session($N, $G, key), Consumed($N, $G, sequence) ]
+
+rule RejectDowngrade:
+  [ !NodeCredential($N, nsk), !GatewayCredential($G, gsk),
+    In(<'join', suite>) ]
+  --[ DowngradeRejected($N, $G, suite) ]->
+  [ ]
+
+rule BeginRekey:
+  [ Session($N, $G, old), Fr(~fresh_pq), Fr(~next_transcript) ]
+  --[ RekeyPrepared($N, $G, old,
+        kdf(~fresh_pq, ~next_transcript, 'suite_0001')) ]->
+  [ RekeySlot($N, $G, old,
+      kdf(~fresh_pq, ~next_transcript, 'suite_0001')) ]
+
+rule CommitRekey:
+  [ RekeySlot($N, $G, old, fresh) ]
+  --[ RekeyCommitted($N, $G, old, fresh), Secret(fresh) ]->
+  [ Session($N, $G, fresh), Erased(old) ]
+
+rule CrashBeforeCommit:
+  [ RekeySlot($N, $G, old, fresh) ]
+  --[ CrashRecoveredOld($N, $G, old) ]->
+  [ Session($N, $G, old) ]
+
+rule CompromiseOldSession:
+  [ Session($N, $G, old) ]
+  --[ Compromise($N, old) ]->
+  [ Out(old) ]
+
+lemma mutual_agreement:
+  "All N G key #i. Commit(N,G,key)@i
+   ==> (Ex transcript #j. Agreement(N,G,transcript)@j & #j = #i)"
+
+lemma accepted_suite_is_normative:
+  "All N G suite #i. SuiteAccepted(N,G,suite)@i
+   ==> suite = 'suite_0001'"
+
+lemma replay_is_not_accepted_twice:
+  "All N G key sequence #i #j.
+     AcceptedFrame(N,G,key,sequence)@i
+   & AcceptedFrame(N,G,key,sequence)@j
+   ==> #i = #j"
+
+lemma fresh_rekey_differs:
+  "All N G old fresh #i. RekeyCommitted(N,G,old,fresh)@i
+   ==> not(old = fresh)"
+
+lemma post_compromise_recovery:
+  "All N G old fresh #commit #compromise.
+     RekeyCommitted(N,G,old,fresh)@commit
+   & Compromise(N,old)@compromise
+   & #commit < #compromise
+   ==> not(Ex #learn. K(fresh)@learn)"
+
+end

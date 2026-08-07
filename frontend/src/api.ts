@@ -110,6 +110,58 @@ export interface GarudaConfig {
   }
 }
 
+export interface ResearchBenchmark {
+  profile: string
+  generated_at_ms: number
+  host_reference: boolean
+  crypto_transaction_ms: number
+  crypto_witnesses: number
+  security_cases: Array<{ id: string; passed: boolean; evidence: string }>
+  scale: Array<{
+    members: number
+    pairwise_edges: number
+    median_ns: number
+    p95_ns: number
+    worst_ns: number
+    aggregate_correct: boolean
+    estimated_pairwise_seed_bytes: number
+  }>
+  packet_loss: Array<{
+    packet_loss_percent: number
+    retransmission_budget: number
+    modeled_delivery_bps: number
+    liveness_expected: boolean
+  }>
+  wire: {
+    json_bytes: number
+    canonical_cbor_bytes: number
+    coap_bytes: number
+    protected_object_bytes: number
+    reduction_bps: number
+  }
+  adaptive_policy: {
+    suite: number
+    rekey_epochs: number
+    batch_size: number
+    fragment_bytes: number
+    redundancy: number
+    retransmission_budget: number
+    threshold: number
+    estimated_energy_units: number
+  }
+  fixed_policy_energy_units: number
+  physical: {
+    cortex_m4_cycles: number | null
+    cortex_m33_cycles: number | null
+    stack_bytes: number | null
+    flash_bytes: number | null
+    energy_microjoules: number | null
+    tvla_max_abs_t: string | null
+    status: string
+  }
+  limitations: string[]
+}
+
 interface ApiErrorEnvelope {
   error?: { code?: string; message?: string }
 }
@@ -142,6 +194,8 @@ export const api = {
   security: () => request<SecurityPosture>('/security'),
   config: () => request<GarudaConfig>('/config'),
   runs: () => request<DemoRun[]>('/runs'),
+  researchBenchmark: () => request<ResearchBenchmark | null>('/research/benchmark'),
+  runResearchBenchmark: () => request<ResearchBenchmark>('/research/benchmark', { method: 'POST' }),
   runDemo: (readings: Array<[number, number]>) =>
     request<DemoRun>('/demo/run', {
       method: 'POST',

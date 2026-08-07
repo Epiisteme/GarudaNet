@@ -432,6 +432,49 @@ pub trait EnergyMeter {
     fn microjoules(&self) -> u64;
 }
 
+/// Lifecycle controls expected from the secure boot/TrustZone integration.
+/// Production ports must permanently lock invasive debug before provisioning
+/// secrets and must fail closed if the lock cannot be attested after reset.
+pub trait SecureDebugLifecycle {
+    fn permanently_lock_debug(&mut self) -> Result<()>;
+    fn debug_is_locked(&self) -> Result<bool>;
+}
+
+/// Records clock/voltage glitch, brownout and control-flow redundancy alarms.
+pub trait FaultMonitor {
+    fn fault_detected(&self) -> Result<bool>;
+    fn record_security_fault(&mut self) -> Result<()>;
+}
+
+/// Hardware-backed quote over boot, configuration and protocol state.
+pub trait RemoteAttestor {
+    fn quote(
+        &mut self,
+        nonce: &[u8; 32],
+        state_digest: &Digest,
+        output: &mut [u8],
+    ) -> Result<usize>;
+}
+
+/// GPIO/scope synchronization boundary used by TVLA and energy experiments.
+pub trait TraceTrigger {
+    fn set_high(&mut self) -> Result<()>;
+    fn set_low(&mut self) -> Result<()>;
+}
+
+/// Executes an independently supplied security predicate twice. A transient
+/// fault must affect both checks identically to be accepted.
+pub fn redundant_security_check(
+    first: impl FnOnce() -> bool,
+    second: impl FnOnce() -> bool,
+) -> Result<()> {
+    if first() && second() {
+        Ok(())
+    } else {
+        Err(Error::Authentication)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ResourceMeasurement {
     pub cycles: u64,
@@ -538,5 +581,14 @@ mod tests {
         assert_eq!(AEAD_KEY_BYTES, 16);
         assert_eq!(NONCE_BYTES, 16);
         assert_eq!(FRAME_HEADER_BYTES, 12);
+    }
+
+    #[test]
+    fn redundant_security_check_fails_closed_on_disagreement() {
+        assert_eq!(redundant_security_check(|| true, || true), Ok(()));
+        assert_eq!(
+            redundant_security_check(|| true, || false),
+            Err(Error::Authentication)
+        );
     }
 }

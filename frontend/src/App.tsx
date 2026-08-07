@@ -5,13 +5,14 @@ import {
   type GarudaConfig,
   type Health,
   type Overview,
+  type ResearchBenchmark,
   type SecurityPosture,
   type ScaleProfile,
   type Topology,
 } from './api'
 
 type WitnessReadings = Array<[number, number]>
-type SectionId = 'overview' | 'topology' | 'transaction' | 'security'
+type SectionId = 'overview' | 'topology' | 'transaction' | 'security' | 'research'
 
 const initialReadings: WitnessReadings = [
   [21, 55],
@@ -26,6 +27,7 @@ const navigationItems: Array<{ id: SectionId; icon: string; label: string }> = [
   { id: 'topology', icon: '◇', label: 'Network mesh' },
   { id: 'transaction', icon: '⇄', label: 'Transactions' },
   { id: 'security', icon: '⌾', label: 'Security posture' },
+  { id: 'research', icon: '⌬', label: 'Research evidence' },
 ]
 
 function ShieldMark() {
@@ -53,10 +55,12 @@ function App() {
   const [security, setSecurity] = useState<SecurityPosture | null>(null)
   const [config, setConfig] = useState<GarudaConfig | null>(null)
   const [runs, setRuns] = useState<DemoRun[]>([])
+  const [research, setResearch] = useState<ResearchBenchmark | null>(null)
   const [readings, setReadings] = useState<WitnessReadings>(initialReadings)
   const [loading, setLoading] = useState(true)
   const [running, setRunning] = useState(false)
   const [scaling, setScaling] = useState(false)
+  const [benchmarking, setBenchmarking] = useState(false)
   const [desiredNodeCount, setDesiredNodeCount] = useState(16)
   const [topologyPage, setTopologyPage] = useState(0)
   const [scaleEvidence, setScaleEvidence] = useState<ScaleProfile | null>(null)
@@ -68,7 +72,7 @@ function App() {
 
   const loadDashboard = useCallback(async () => {
     try {
-      const [healthData, overviewData, topologyData, securityData, configData, runData] =
+      const [healthData, overviewData, topologyData, securityData, configData, runData, researchData] =
         await Promise.all([
           api.health(),
           api.overview(),
@@ -76,6 +80,7 @@ function App() {
           api.security(),
           api.config(),
           api.runs(),
+          api.researchBenchmark(),
         ])
       setHealth(healthData)
       setOverview(overviewData)
@@ -85,6 +90,7 @@ function App() {
       setSecurity(securityData)
       setConfig(configData)
       setRuns(runData)
+      setResearch(researchData)
       setError(null)
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : 'Unable to reach the gateway')
@@ -177,6 +183,18 @@ function App() {
       setError(requestError instanceof Error ? requestError.message : 'Unable to scale the sensor mesh')
     } finally {
       setScaling(false)
+    }
+  }
+
+  async function executeResearchBenchmark() {
+    setBenchmarking(true)
+    setError(null)
+    try {
+      setResearch(await api.runResearchBenchmark())
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'Research benchmark failed')
+    } finally {
+      setBenchmarking(false)
     }
   }
 
@@ -383,6 +401,42 @@ function App() {
                 <span><small>EPOCH</small><strong>{config?.epoch_seconds ?? '—'}<em>s</em></strong></span>
               </div>
               <div className="embedded-line"><span>no_std core</span><b>{config?.embedded_limits.members ?? 64} nodes · {config?.embedded_limits.radio_frame_bytes ?? 128} B frames</b></div>
+            </section>
+
+            <section className="panel research-panel navigable-section" id="research" tabIndex={-1}>
+              <div className="panel-heading research-heading">
+                <div><span className="section-kicker">FALSIFIABLE EVIDENCE</span><h2>Doctoral research matrix</h2></div>
+                <button type="button" className="benchmark-button" disabled={benchmarking} onClick={() => void executeResearchBenchmark()}>
+                  {benchmarking ? 'Benchmarking…' : research ? 'Run again' : 'Run benchmark'}
+                </button>
+              </div>
+              {!research ? (
+                <div className="empty-state">Run the host suite to execute negative security cases, the five-witness PQ transaction, and 5/16/32/64-node scale trials.</div>
+              ) : (
+                <>
+                  <div className="research-summary">
+                    <span><small>SECURITY CASES</small><strong>{research.security_cases.filter((item) => item.passed).length}/{research.security_cases.length}</strong></span>
+                    <span><small>PQ TRANSACTION</small><strong>{research.crypto_transaction_ms} ms</strong></span>
+                    <span><small>WIRE REDUCTION</small><strong>{(research.wire.reduction_bps / 100).toFixed(1)}%</strong></span>
+                    <span><small>WITNESSES</small><strong>{research.crypto_witnesses}</strong></span>
+                  </div>
+                  <div className="scale-table" role="table" aria-label="Aggregation scale benchmark">
+                    <div role="row"><b>Nodes</b><b>Edges</b><b>Median</b><b>p95</b><b>State</b></div>
+                    {research.scale.map((item) => (
+                      <div role="row" key={item.members}>
+                        <span>{item.members}</span><span>{item.pairwise_edges}</span>
+                        <span>{(item.median_ns / 1_000_000).toFixed(3)} ms</span>
+                        <span>{(item.p95_ns / 1_000_000).toFixed(3)} ms</span>
+                        <span className={item.aggregate_correct ? 'evidence-pass' : 'evidence-fail'}>{item.aggregate_correct ? 'verified' : 'failed'}</span>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="evidence-boundaries">
+                    <article><strong>Host evidence</strong><p>Real ML-KEM, ML-DSA, Ascon, crash, malicious-input and constrained-wire paths executed.</p></article>
+                    <article><strong>Physical evidence pending</strong><p>{research.physical.status}</p></article>
+                  </div>
+                </>
+              )}
             </section>
           </div>
         </div>

@@ -27,6 +27,7 @@ use tower_http::{
 use crate::{
     config::ClusterConfig,
     demo::{SensorDemoReport, run_five_node_gateway_demo_with_readings},
+    research::{ResearchBenchmarkReport, run_research_benchmark},
 };
 
 const HISTORY_LIMIT: usize = 20;
@@ -40,6 +41,7 @@ pub struct ApiState {
     next_run: Arc<AtomicU64>,
     sensor_nodes: Arc<AtomicUsize>,
     runs: Arc<RwLock<VecDeque<DemoRun>>>,
+    research_report: Arc<RwLock<Option<ResearchBenchmarkReport>>>,
 }
 
 impl Default for ApiState {
@@ -49,6 +51,7 @@ impl Default for ApiState {
             next_run: Arc::new(AtomicU64::new(1)),
             sensor_nodes: Arc::new(AtomicUsize::new(DEFAULT_SENSOR_NODES)),
             runs: Arc::new(RwLock::new(VecDeque::with_capacity(HISTORY_LIMIT))),
+            research_report: Arc::new(RwLock::new(None)),
         }
     }
 }
@@ -249,7 +252,11 @@ pub fn router(state: ApiState, web_dir: impl Into<PathBuf>) -> Router {
         .route("/security", get(security))
         .route("/config", get(config))
         .route("/runs", get(runs))
-        .route("/demo/run", post(run_demo));
+        .route("/demo/run", post(run_demo))
+        .route(
+            "/research/benchmark",
+            get(latest_research_benchmark).post(run_research),
+        );
 
     let web_dir = web_dir.into();
     let index = web_dir.join("index.html");
@@ -454,6 +461,31 @@ async fn config() -> Json<ConfigResponse> {
 
 async fn runs(State(state): State<ApiState>) -> Json<Vec<DemoRun>> {
     Json(state.runs.read().await.iter().cloned().collect())
+}
+
+async fn latest_research_benchmark(
+    State(state): State<ApiState>,
+) -> Json<Option<ResearchBenchmarkReport>> {
+    Json(state.research_report.read().await.clone())
+}
+
+async fn run_research(
+    State(state): State<ApiState>,
+) -> Result<Json<ResearchBenchmarkReport>, ApiError> {
+    let report = tokio::task::spawn_blocking(run_research_benchmark)
+        .await
+        .map_err(|_| ApiError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: "research_worker_failed",
+            message: "research benchmark worker terminated unexpectedly".into(),
+        })?
+        .map_err(|error| ApiError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: "research_benchmark_failed",
+            message: error.to_string(),
+        })?;
+    *state.research_report.write().await = Some(report.clone());
+    Ok(Json(report))
 }
 
 async fn run_demo(
@@ -741,5 +773,44 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn research_endpoint_runs_security_and_scale_matrix() {
+        let app = router(
+            ApiState::default(),
+            std::env::temp_dir().join("missing-web"),
+        );
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/research/benchmark")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let report: ResearchBenchmarkReport = serde_json::from_slice(&body).unwrap();
+        assert!(report.security_cases.iter().all(|case| case.passed));
+        assert_eq!(
+            report
+                .scale
+                .iter()
+                .map(|measurement| measurement.members)
+                .collect::<Vec<_>>(),
+            [5, 16, 32, 64]
+        );
+
+        let response = app
+            .oneshot(
+                Request::get("/api/v1/research/benchmark")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 }
