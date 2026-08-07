@@ -7,6 +7,9 @@ SCHEMES="${PQM4_SCHEMES:-ml-kem-512 ml-dsa-44}"
 RESULTS="${GARUDANET_RESULTS:-$(pwd)/artifacts/pqm4}"
 
 mkdir -p "$RESULTS"
+# pqm4 is executed from its own checkout. Resolve the evidence directory first
+# so caller-provided relative paths remain anchored to the GarudaNet checkout.
+RESULTS="$(cd "$RESULTS" && pwd -P)"
 cd "$PQM4_ROOT"
 
 # pqm4 performs functional failure tests, cross-implementation deterministic
