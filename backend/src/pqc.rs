@@ -24,7 +24,7 @@ pub const ML_KEM_512_PUBLIC_KEY_BYTES: usize = 800;
 pub const ML_KEM_512_CIPHERTEXT_BYTES: usize = 768;
 pub const ML_DSA_44_PUBLIC_KEY_BYTES: usize = 1312;
 pub const ML_DSA_65_PUBLIC_KEY_BYTES: usize = 1952;
-pub const CRYPTO_PROVENANCE: &str = include_str!("../security/crypto-provenance.toml");
+pub const CRYPTO_PROVENANCE: &str = include_str!("../../security/crypto-provenance.toml");
 
 pub trait DeviceIdentity {
     fn public_key_bytes(&self) -> Vec<u8>;

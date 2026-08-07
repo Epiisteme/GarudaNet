@@ -1,0 +1,15 @@
+{
+  "name": "garudanet-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "workspaces": [
+    "frontend"
+  ],
+  "scripts": {
+    "dev:backend": "cargo run -p garudanet --bin garudanet-api",
+    "dev:frontend": "npm --prefix frontend run dev",
+    "build": "npm --prefix frontend run build",
+    "test:backend": "cargo test --workspace --all-features",
+    "check:backend": "cargo clippy --workspace --all-targets --all-features -- -D warnings"
+  }
+}

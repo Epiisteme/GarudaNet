@@ -54,7 +54,9 @@ pub fn issue_ml_dsa_certificate(
     certificate
 }
 
-fn verifier_from_certificate(certificate: &DeviceCertificate) -> Result<Box<dyn AttestationVerifier>> {
+fn verifier_from_certificate(
+    certificate: &DeviceCertificate,
+) -> Result<Box<dyn AttestationVerifier>> {
     // Try ML-DSA-65 first (PA/gateway), fall back to ML-DSA-44 (sensor).
     if let Ok(verifier) = MlDsa65Verifier::from_public_key_bytes(&certificate.verifying_key) {
         return Ok(Box::new(verifier));
@@ -325,11 +327,7 @@ pub struct GatewayEstablishedJoin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        config::ClusterConfig,
-        join::JoinResponse,
-        pqc::MlDsa44Identity,
-    };
+    use crate::{config::ClusterConfig, join::JoinResponse, pqc::MlDsa44Identity};
 
     struct Fixture {
         pa: MlDsa44Identity,

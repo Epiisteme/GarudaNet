@@ -51,7 +51,7 @@ acvp_ascon_hash_vectors = "PINNED_ACVP_ASCON_HASH"     # Ascon ACVP/CAESAR KAT s
 policy = "Before publication or certification, pin each NIST ACVP/KAT corpus version, archive its checksum, and run it against the host implementation and the embedded pqm4/PQClean binding."
 
 [ci]
-host_test_command = "cargo test --all-features --offline"
+host_test_command = "cargo test --workspace --all-features --offline"
 board_test_command = "scripts/run-pqm4.sh"
 fuzz_test_command = "cargo fuzz run --all-features --offline -j 4 -- -max_total_time=300"
 kat_comparison_job = "CI job compares host KAT output vs board KAT output for every pinned scheme."

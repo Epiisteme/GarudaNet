@@ -79,7 +79,12 @@ impl ManagementPayload {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         match self {
-            Self::RevocationList { epoch, revoked_ids, max_crl_size, valid_until } => {
+            Self::RevocationList {
+                epoch,
+                revoked_ids,
+                max_crl_size,
+                valid_until,
+            } => {
                 out.push(0x01);
                 out.extend_from_slice(&epoch.to_le_bytes());
                 out.extend_from_slice(&max_crl_size.to_le_bytes());
@@ -89,12 +94,19 @@ impl ManagementPayload {
                     out.extend_from_slice(&id.to_le_bytes());
                 }
             }
-            Self::RekeyAnnouncement { new_epoch, new_key_generation } => {
+            Self::RekeyAnnouncement {
+                new_epoch,
+                new_key_generation,
+            } => {
                 out.push(0x02);
                 out.extend_from_slice(&new_epoch.to_le_bytes());
                 out.extend_from_slice(&new_key_generation.to_le_bytes());
             }
-            Self::OfflineSensorPolicy { epoch, max_offline_epochs, action } => {
+            Self::OfflineSensorPolicy {
+                epoch,
+                max_offline_epochs,
+                action,
+            } => {
                 out.push(0x03);
                 out.extend_from_slice(&epoch.to_le_bytes());
                 out.extend_from_slice(&max_offline_epochs.to_le_bytes());
@@ -123,10 +135,17 @@ impl ManagementPayload {
                     if offset + 2 > rest.len() {
                         return Err(Error::InvalidFrame);
                     }
-                    revoked_ids.push(u16::from_le_bytes(rest[offset..offset + 2].try_into().unwrap()));
+                    revoked_ids.push(u16::from_le_bytes(
+                        rest[offset..offset + 2].try_into().unwrap(),
+                    ));
                     offset += 2;
                 }
-                Ok(Self::RevocationList { epoch, revoked_ids, max_crl_size, valid_until })
+                Ok(Self::RevocationList {
+                    epoch,
+                    revoked_ids,
+                    max_crl_size,
+                    valid_until,
+                })
             }
             0x02 => {
                 if rest.len() < 8 {
@@ -134,7 +153,10 @@ impl ManagementPayload {
                 }
                 let new_epoch = u32::from_le_bytes(rest[0..4].try_into().unwrap());
                 let new_key_generation = u32::from_le_bytes(rest[4..8].try_into().unwrap());
-                Ok(Self::RekeyAnnouncement { new_epoch, new_key_generation })
+                Ok(Self::RekeyAnnouncement {
+                    new_epoch,
+                    new_key_generation,
+                })
             }
             0x03 => {
                 if rest.len() < 7 {
@@ -147,7 +169,11 @@ impl ManagementPayload {
                     2 => OfflineAction::Decommission,
                     _ => return Err(Error::InvalidFrame),
                 };
-                Ok(Self::OfflineSensorPolicy { epoch, max_offline_epochs, action })
+                Ok(Self::OfflineSensorPolicy {
+                    epoch,
+                    max_offline_epochs,
+                    action,
+                })
             }
             _ => Err(Error::InvalidFrame),
         }
@@ -346,7 +372,10 @@ mod tests {
         let n = nonce(1, 42, 0, 3, 9);
         let ct = seal(&key, &n, b"header", b"payload").unwrap();
         // Opening with wrong key fails authentication.
-        assert_eq!(open(&wrong_key, &n, b"header", &ct), Err(Error::Authentication));
+        assert_eq!(
+            open(&wrong_key, &n, b"header", &ct),
+            Err(Error::Authentication)
+        );
         // Replay window must NOT have committed the sequence number.
         let mut w = ReplayWindow::default();
         w.precheck(3, 3, 9).unwrap();

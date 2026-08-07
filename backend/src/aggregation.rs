@@ -144,8 +144,8 @@ pub fn unmask(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
     use crate::shamir::split;
+    use std::collections::BTreeSet;
     fn seed(v: u8) -> Seed {
         [v; 32]
     }
@@ -208,19 +208,23 @@ mod tests {
                 nodes[j].pairwise.insert((i + 1) as u16, shared);
             }
         }
-        let readings: Vec<Vec<u32>> = (1..=5).map(|i| vec![i as u32 * 10, i as u32 * 10 + 1]).collect();
-        let submissions: Vec<Submission> = nodes.iter().zip(&readings)
+        let readings: Vec<Vec<u32>> = (1..=5)
+            .map(|i| vec![i as u32 * 10, i as u32 * 10 + 1])
+            .collect();
+        let submissions: Vec<Submission> = nodes
+            .iter()
+            .zip(&readings)
             .map(|(node, reading)| node.mask(epoch, reading))
             .collect();
         // Survivors: 1, 2, 3   Dropouts: 4, 5
         let survivors: BTreeSet<u16> = [1, 2, 3].into_iter().collect();
         let dropouts: BTreeSet<u16> = [4, 5].into_iter().collect();
-        let survivor_submissions: Vec<Submission> = submissions.into_iter()
+        let survivor_submissions: Vec<Submission> = submissions
+            .into_iter()
             .filter(|s| survivors.contains(&s.node))
             .collect();
-        let survivor_self_seeds: BTreeMap<u16, Seed> = survivors.iter()
-            .map(|id| (*id, [*id as u8; 32]))
-            .collect();
+        let survivor_self_seeds: BTreeMap<u16, Seed> =
+            survivors.iter().map(|id| (*id, [*id as u8; 32])).collect();
         let mut dropout_pairwise = BTreeMap::new();
         for s in &survivors {
             for d in &dropouts {
@@ -230,16 +234,40 @@ mod tests {
                 dropout_pairwise.insert((*s, *d), shared);
             }
         }
-        let aggregate = unmask(epoch, &survivor_submissions, dims, &survivor_self_seeds, &dropout_pairwise).unwrap();
-        let survivor_readings: Vec<Vec<u32>> = (1..=5).filter(|id| survivors.contains(id)).map(|id| readings[(id - 1) as usize].clone()).collect();
-        let expected: Vec<u32> = (0..dims).map(|d| survivor_readings.iter().map(|r| r[d]).sum()).collect();
-        assert_eq!(aggregate, expected, "aggregate={:?} expected={:?} survivors={:?}", aggregate, expected, survivors);
+        let aggregate = unmask(
+            epoch,
+            &survivor_submissions,
+            dims,
+            &survivor_self_seeds,
+            &dropout_pairwise,
+        )
+        .unwrap();
+        let survivor_readings: Vec<Vec<u32>> = (1..=5)
+            .filter(|id| survivors.contains(id))
+            .map(|id| readings[(id - 1) as usize].clone())
+            .collect();
+        let expected: Vec<u32> = (0..dims)
+            .map(|d| survivor_readings.iter().map(|r| r[d]).sum())
+            .collect();
+        assert_eq!(
+            aggregate, expected,
+            "aggregate={:?} expected={:?} survivors={:?}",
+            aggregate, expected, survivors
+        );
     }
 
     #[test]
     fn missing_edge_fail_closed() {
-        let mut n1 = MaskingNode { id: 1, self_seed: seed(1), pairwise: BTreeMap::new() };
-        let mut n2 = MaskingNode { id: 2, self_seed: seed(2), pairwise: BTreeMap::new() };
+        let mut n1 = MaskingNode {
+            id: 1,
+            self_seed: seed(1),
+            pairwise: BTreeMap::new(),
+        };
+        let mut n2 = MaskingNode {
+            id: 2,
+            self_seed: seed(2),
+            pairwise: BTreeMap::new(),
+        };
         n1.pairwise.insert(2, seed(99));
         n2.pairwise.insert(1, seed(99));
         let submissions = [n1.mask(7, &[10]), n2.mask(7, &[20])];
@@ -251,8 +279,16 @@ mod tests {
 
     #[test]
     fn malicious_minority_rejected_by_commitment_check() {
-        let mut n1 = MaskingNode { id: 1, self_seed: seed(1), pairwise: BTreeMap::new() };
-        let mut n2 = MaskingNode { id: 2, self_seed: seed(2), pairwise: BTreeMap::new() };
+        let mut n1 = MaskingNode {
+            id: 1,
+            self_seed: seed(1),
+            pairwise: BTreeMap::new(),
+        };
+        let mut n2 = MaskingNode {
+            id: 2,
+            self_seed: seed(2),
+            pairwise: BTreeMap::new(),
+        };
         n1.pairwise.insert(2, seed(99));
         n2.pairwise.insert(1, seed(99));
         let valid = n1.mask(7, &[10]);
@@ -288,7 +324,8 @@ mod tests {
         let pairwise_edges = survivors * dropouts;
         let pairwise_shares_count = pairwise_edges * threshold;
         let total_share_bytes = (self_shares_count + pairwise_shares_count) * bytes_per_share;
-        let uplink_per_survivor = threshold * bytes_per_share + dropouts * threshold * bytes_per_share;
+        let uplink_per_survivor =
+            threshold * bytes_per_share + dropouts * threshold * bytes_per_share;
         assert!(uplink_per_survivor < 20000);
         assert!(total_share_bytes < 700_000);
     }

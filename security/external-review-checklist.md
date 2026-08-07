@@ -38,12 +38,12 @@ before any FIPS/CC certification path.
 
 ## Implementation Review
 
-- [ ] `src/crypto.rs` — no variable-time operations on secrets.
-- [ ] `src/shamir.rs` — no variable-time GF(2^8) operations.
-- [ ] `src/frame.rs` — replay bitmap is constant-time.
-- [ ] `src/persistence.rs` — authenticated encryption is always verified.
-- [ ] `src/pqc.rs` — adapters are zeroizing correctly.
-- [ ] `src/join.rs` — transcript binding covers all fields.
+- [ ] `backend/src/crypto.rs` — no variable-time operations on secrets.
+- [ ] `backend/src/shamir.rs` — no variable-time GF(2^8) operations.
+- [ ] `backend/src/frame.rs` — replay bitmap is constant-time.
+- [ ] `backend/src/persistence.rs` — authenticated records are always verified.
+- [ ] `backend/src/pqc.rs` — adapters are zeroizing correctly.
+- [ ] `backend/src/join.rs` — transcript binding covers all fields.
 
 ## Certification Path
 

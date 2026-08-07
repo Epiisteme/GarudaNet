@@ -4,7 +4,7 @@
 
 ### Scope
 Model the authenticated join, rekey, and confirmation sub-protocols
-(from `src/pqc_join.rs` and `src/join.rs`).
+(from `backend/src/pqc_join.rs` and `backend/src/join.rs`).
 
 ### Threat model
 - Dolev-Yao active network adversary (ADV-1 + ADV-2 capabilities).

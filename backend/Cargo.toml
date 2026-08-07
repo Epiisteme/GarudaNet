@@ -1,0 +1,37 @@
+[package]
+name = "garudanet"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+description = "Post-quantum secure aggregation backend and Axum gateway for GarudaNet"
+
+[features]
+default = ["pqc"]
+pqc = ["dep:ml-kem", "dep:ml-dsa"]
+
+[dependencies]
+ascon-aead = { version = "0.6", default-features = false, features = ["alloc"] }
+ascon-hash = { version = "0.4", default-features = false, features = ["alloc", "zeroize"] }
+axum = "0.8.9"
+garudanet-core = { path = "../crates/garudanet-core" }
+ml-dsa = { version = "0.1.1", optional = true, default-features = false, features = ["getrandom", "zeroize"] }
+ml-kem = { version = "0.3.2", optional = true, default-features = false, features = ["getrandom", "zeroize"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
+tower-http = { version = "0.7", features = ["cors", "fs", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+zeroize = { version = "1.8", features = ["derive"] }
+
+[dev-dependencies]
+hex = "0.4"
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
+
+[[bin]]
+name = "garudanet-api"
+path = "src/bin/garudanet-api.rs"
+required-features = ["pqc"]

@@ -74,6 +74,11 @@ docs/_build/
 # PyBuilder
 .pybuilder/
 target/
+node_modules/
+frontend/dist/
+*.tsbuildinfo
+.vite/
+artifacts/
 
 # Jupyter Notebook
 .ipynb_checkpoints

@@ -6,6 +6,8 @@
 
 pub mod accumulator;
 pub mod aggregation;
+#[cfg(feature = "pqc")]
+pub mod api;
 pub mod config;
 pub mod crypto;
 #[cfg(feature = "pqc")]

@@ -1,4 +1,4 @@
-//! Executable two-sensor WSN transaction used by the repository example.
+//! Executable authenticated multi-sensor WSN transactions.
 
 use std::collections::BTreeMap;
 
@@ -11,7 +11,7 @@ use crate::{
     join::{DeviceCertificate, DeviceRole, JoinParameters, LinkKeyState, SessionKeys},
     pqc::{MlDsa44Identity, MlDsa65Identity, MlDsa65Verifier},
     pqc_join::{JoinEvidence, SensorJoin, gateway_accept_request, issue_ml_dsa_certificate},
-    protocol::{Aggregator, GatewayPolicy, AttestationSigner, AttestationVerifier},
+    protocol::{Aggregator, AttestationSigner, AttestationVerifier, GatewayPolicy},
     shamir::split,
 };
 
@@ -21,11 +21,11 @@ const GATEWAY_ID: NodeId = 100;
 const UPLINK: u8 = 0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TwoNodeDemoReport {
-    pub node_readings: [Reading; 2],
+pub struct SensorDemoReport {
+    pub node_readings: Vec<Reading>,
     pub aggregate: Reading,
-    pub encrypted_frame_bytes: [usize; 2],
-    pub kem_ciphertext_bytes: [usize; 2],
+    pub encrypted_frame_bytes: Vec<usize>,
+    pub kem_ciphertext_bytes: Vec<usize>,
     pub survivor_bitmap: u64,
     pub witness_count: usize,
     pub tamper_rejected: bool,
@@ -33,6 +33,9 @@ pub struct TwoNodeDemoReport {
     pub authenticated_joins: usize,
     pub rekey_generation: u32,
 }
+
+/// Compatibility alias for callers of the original two-node demonstration.
+pub type TwoNodeDemoReport = SensorDemoReport;
 
 fn execute_authenticated_join(
     sensor_identity: &impl AttestationSigner,
@@ -110,23 +113,73 @@ fn decode_submission(node: NodeId, payload: &[u8]) -> Result<Submission> {
 /// Runs a complete transaction with two sensor nodes and one gateway. The
 /// gateway co-locates the design's AGN/ACC roles for this small demonstration.
 pub fn run_two_node_gateway_demo() -> Result<TwoNodeDemoReport> {
-    let node_ids = [1u16, 2u16];
-    let node_readings = [vec![21, 55], vec![24, 60]];
-    let self_seeds: [Seed; 2] = [[0x11; 32], [0x22; 32]];
-    let pairwise_seed: Seed = [0x55; 32];
+    run_two_node_gateway_demo_with_readings([vec![21, 55], vec![24, 60]])
+}
 
-    let nodes = [
-        MaskingNode {
-            id: node_ids[0],
-            self_seed: self_seeds[0],
-            pairwise: BTreeMap::from([(node_ids[1], pairwise_seed)]),
-        },
-        MaskingNode {
-            id: node_ids[1],
-            self_seed: self_seeds[1],
-            pairwise: BTreeMap::from([(node_ids[0], pairwise_seed)]),
-        },
-    ];
+/// Runs the secure transaction with caller-provided two-dimensional readings.
+/// The same authenticated join, masking, AEAD, replay, attestation, witness,
+/// and make-before-break rekey path is exercised for every invocation.
+pub fn run_two_node_gateway_demo_with_readings(
+    node_readings: [Reading; 2],
+) -> Result<TwoNodeDemoReport> {
+    run_gateway_demo_with_readings(node_readings.into())
+}
+
+/// Runs the default five-witness secure transaction.
+pub fn run_five_node_gateway_demo() -> Result<SensorDemoReport> {
+    run_five_node_gateway_demo_with_readings([
+        vec![21, 55],
+        vec![24, 60],
+        vec![19, 48],
+        vec![27, 52],
+        vec![23, 57],
+    ])
+}
+
+pub fn run_five_node_gateway_demo_with_readings(
+    node_readings: [Reading; 5],
+) -> Result<SensorDemoReport> {
+    run_gateway_demo_with_readings(node_readings.into())
+}
+
+/// Executes the authenticated join, protected R1 upload, threshold unmasking,
+/// witness verification, replay/tamper checks, and rekey for every participant.
+pub fn run_gateway_demo_with_readings(node_readings: Vec<Reading>) -> Result<SensorDemoReport> {
+    let participant_count = node_readings.len();
+    if !(2..=64).contains(&participant_count) {
+        return Err(Error::InvalidConfig(
+            "secure demo requires 2..=64 participating sensors",
+        ));
+    }
+    if node_readings.iter().any(|reading| reading.len() != 2) {
+        return Err(Error::InvalidConfig(
+            "secure demo requires exactly two dimensions per sensor",
+        ));
+    }
+    let threshold = participant_count / 2 + 1;
+    let node_ids: Vec<NodeId> = (1..=participant_count as NodeId).collect();
+    let self_seeds: Vec<Seed> = node_ids
+        .iter()
+        .map(|id| [0x10u8.wrapping_add(*id as u8); 32])
+        .collect();
+    let mut nodes: Vec<MaskingNode> = node_ids
+        .iter()
+        .enumerate()
+        .map(|(index, id)| MaskingNode {
+            id: *id,
+            self_seed: self_seeds[index],
+            pairwise: BTreeMap::new(),
+        })
+        .collect();
+    for left in 0..participant_count {
+        for right in (left + 1)..participant_count {
+            let seed = [0x55u8
+                .wrapping_add((left as u8).wrapping_mul(17))
+                .wrapping_add((right as u8).wrapping_mul(31)); 32];
+            nodes[left].pairwise.insert(node_ids[right], seed);
+            nodes[right].pairwise.insert(node_ids[left], seed);
+        }
+    }
 
     let provisioning_authority = MlDsa65Identity::generate();
     let provisioning_verifier = MlDsa65Verifier::from_signing_key(&provisioning_authority);
@@ -139,61 +192,68 @@ pub fn run_two_node_gateway_demo() -> Result<TwoNodeDemoReport> {
         &gateway_identity,
         &provisioning_authority,
     );
-    let sensor_identities = [MlDsa44Identity::generate(), MlDsa44Identity::generate()];
-    let sensor_certificates = [0usize, 1usize].map(|index| {
-        issue_ml_dsa_certificate(
-            node_ids[index],
-            DeviceRole::Sensor,
-            0,
-            10_000,
-            &sensor_identities[index],
-            &provisioning_authority,
-        )
-    });
+    let sensor_identities: Vec<_> = (0..participant_count)
+        .map(|_| MlDsa44Identity::generate())
+        .collect();
+    let sensor_certificates: Vec<_> = (0..participant_count)
+        .map(|index| {
+            issue_ml_dsa_certificate(
+                node_ids[index],
+                DeviceRole::Sensor,
+                0,
+                10_000,
+                &sensor_identities[index],
+                &provisioning_authority,
+            )
+        })
+        .collect();
     let parameters = JoinParameters {
         cluster: Default::default(),
         suite_id: 0x01,
     };
-    let joins = [0usize, 1usize].map(|index| {
-        execute_authenticated_join(
-            &sensor_identities[index],
-            sensor_certificates[index].clone(),
-            &gateway_identity,
-            &gateway_certificate,
-            &provisioning_verifier,
-            parameters.clone(),
-            [0x40 + index as u8; 32],
-        )
-    });
-    let joins = [joins[0].clone()?, joins[1].clone()?];
-    let mut node_link_states = [
-        LinkKeyState::new(joins[0].0.clone()),
-        LinkKeyState::new(joins[1].0.clone()),
-    ];
-    let mut gateway_link_states = [
-        LinkKeyState::new(joins[0].1.clone()),
-        LinkKeyState::new(joins[1].1.clone()),
-    ];
+    let joins: Vec<_> = (0..participant_count)
+        .map(|index| {
+            execute_authenticated_join(
+                &sensor_identities[index],
+                sensor_certificates[index].clone(),
+                &gateway_identity,
+                &gateway_certificate,
+                &provisioning_verifier,
+                parameters.clone(),
+                [0x40u8.wrapping_add(index as u8); 32],
+            )
+        })
+        .collect::<Result<_>>()?;
+    let mut node_link_states: Vec<_> = joins
+        .iter()
+        .map(|join| LinkKeyState::new(join.0.clone()))
+        .collect();
+    let mut gateway_link_states: Vec<_> = joins
+        .iter()
+        .map(|join| LinkKeyState::new(join.1.clone()))
+        .collect();
 
-    let local_submissions = [
-        nodes[0].mask(EPOCH, &node_readings[0]),
-        nodes[1].mask(EPOCH, &node_readings[1]),
-    ];
-    let frames = [0usize, 1usize].map(|index| {
-        seal_frame(
-            Header {
-                message_type: MessageType::R1,
-                cluster: CLUSTER,
-                source: node_ids[index],
-                epoch: EPOCH,
-                sequence: 1,
-            },
-            UPLINK,
-            &node_link_states[index].active().uplink,
-            &encode_submission(&local_submissions[index]),
-        )
-    });
-    let frames = [frames[0].clone()?, frames[1].clone()?];
+    let local_submissions: Vec<_> = nodes
+        .iter()
+        .zip(&node_readings)
+        .map(|(node, reading)| node.mask(EPOCH, reading))
+        .collect();
+    let frames: Vec<_> = (0..participant_count)
+        .map(|index| {
+            seal_frame(
+                Header {
+                    message_type: MessageType::R1,
+                    cluster: CLUSTER,
+                    source: node_ids[index],
+                    epoch: EPOCH,
+                    sequence: 1,
+                },
+                UPLINK,
+                &node_link_states[index].active().uplink,
+                &encode_submission(&local_submissions[index]),
+            )
+        })
+        .collect::<Result<_>>()?;
 
     let mut tampered = frames[0].clone();
     let last = tampered.last_mut().ok_or(Error::InvalidFrame)?;
@@ -206,9 +266,11 @@ pub fn run_two_node_gateway_demo() -> Result<TwoNodeDemoReport> {
         return Err(Error::Integrity);
     }
 
-    let mut replay_windows = [ReplayWindow::default(), ReplayWindow::default()];
-    let mut received = Vec::with_capacity(2);
-    for index in 0..2 {
+    let mut replay_windows: Vec<_> = (0..participant_count)
+        .map(|_| ReplayWindow::default())
+        .collect();
+    let mut received = Vec::with_capacity(participant_count);
+    for index in 0..participant_count {
         let header = Header::decode(&frames[index])?;
         replay_windows[index].precheck(EPOCH, header.epoch, header.sequence)?;
         let (opened_header, plaintext) = open_frame(
@@ -234,7 +296,7 @@ pub fn run_two_node_gateway_demo() -> Result<TwoNodeDemoReport> {
     }
 
     let gateway_verifier = gateway_identity.verifier();
-    let mut coordinator = Aggregator::new(node_ids, 2, 2, [0; 32])?;
+    let mut coordinator = Aggregator::new(node_ids.clone(), threshold, 2, [0; 32])?;
     coordinator.advertise(EPOCH)?;
     for submission in &received {
         coordinator.submit(submission.clone())?;
@@ -245,7 +307,13 @@ pub fn run_two_node_gateway_demo() -> Result<TwoNodeDemoReport> {
         .iter()
         .enumerate()
         .map(|(index, node)| {
-            let shares = split(&self_seeds[index], 2, 2, &[0x80 + index as u8; 32])?;
+            let random = vec![0x80u8.wrapping_add(index as u8); (threshold - 1) * 32];
+            let shares = split(
+                &self_seeds[index],
+                threshold as u8,
+                participant_count as u8,
+                &random,
+            )?;
             Ok((*node, shares))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
@@ -261,7 +329,7 @@ pub fn run_two_node_gateway_demo() -> Result<TwoNodeDemoReport> {
         .iter()
         .map(|submission| accumulator.witness(submission.node, submission.commitment))
         .collect::<Result<_>>()?;
-    let mut gateway = GatewayPolicy::new(node_ids, 2, 2, 0, [0; 32])?;
+    let mut gateway = GatewayPolicy::new(node_ids, threshold, 2, 0, [0; 32])?;
     gateway.verify_with_witnesses_and_advance(&attestation, &witnesses, &gateway_verifier)?;
 
     // Make-before-break rekey: the old active keys remain usable while a
@@ -289,19 +357,19 @@ pub fn run_two_node_gateway_demo() -> Result<TwoNodeDemoReport> {
         return Err(Error::Integrity);
     }
 
-    Ok(TwoNodeDemoReport {
+    Ok(SensorDemoReport {
         node_readings,
         aggregate: attestation.aggregate,
-        encrypted_frame_bytes: [frames[0].len(), frames[1].len()],
-        kem_ciphertext_bytes: [
-            joins[0].2.kem_ciphertext_bytes,
-            joins[1].2.kem_ciphertext_bytes,
-        ],
+        encrypted_frame_bytes: frames.iter().map(Vec::len).collect(),
+        kem_ciphertext_bytes: joins
+            .iter()
+            .map(|join| join.2.kem_ciphertext_bytes)
+            .collect(),
         survivor_bitmap: attestation.survivor_bitmap,
         witness_count: witnesses.len(),
         tamper_rejected,
         replay_rejected,
-        authenticated_joins: 3,
+        authenticated_joins: participant_count + 1,
         rekey_generation: node_link_states[0].generation(),
     })
 }
@@ -320,6 +388,20 @@ mod tests {
         assert!(report.tamper_rejected);
         assert!(report.replay_rejected);
         assert_eq!(report.authenticated_joins, 3);
+        assert_eq!(report.rekey_generation, 1);
+    }
+
+    #[test]
+    fn five_witness_transaction_authenticates_every_sensor_and_releases_sum() {
+        let report = run_five_node_gateway_demo().unwrap();
+        assert_eq!(report.aggregate, vec![114, 272]);
+        assert_eq!(report.survivor_bitmap, 0b1_1111);
+        assert_eq!(report.witness_count, 5);
+        assert_eq!(report.encrypted_frame_bytes.len(), 5);
+        assert_eq!(report.kem_ciphertext_bytes, vec![768; 5]);
+        assert!(report.tamper_rejected);
+        assert!(report.replay_rejected);
+        assert_eq!(report.authenticated_joins, 6);
         assert_eq!(report.rekey_generation, 1);
     }
 }

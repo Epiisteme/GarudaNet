@@ -1,8 +1,19 @@
 # GarudaNet
 
-GarudaNet is a host-side Rust reference implementation of
-`EPIC-PQ-WSN-2026-DD01`: a post-quantum protected wireless-sensor network with
-pairwise-masked secure aggregation and a hash-based accumulator.
+GarudaNet is a Rust + React monorepo implementing `EPIC-PQ-WSN-2026-DD01`: a
+post-quantum protected wireless-sensor network with pairwise-masked secure
+aggregation, an Axum/Tokio gateway, and an interactive operations console.
+
+## Monorepo layout
+
+| Path | Purpose |
+| --- | --- |
+| `backend/` | Rust protocol library, Axum API gateway, CLI, tests, and executable two-node example |
+| `frontend/` | React 19 + Vite operations console; all runtime data comes from the API |
+| `crates/garudanet-core/` | Allocation-free `no_std` embedded protocol boundary |
+| `security/` | Threat model, provenance, hardware-root-of-trust and review evidence |
+| `embedded/` | Zephyr/RIOT integration contracts and measurement guidance |
+| `fuzz/` | Structure-aware cargo-fuzz targets wired to `backend/` |
 
 ## Implemented design surface
 
@@ -13,7 +24,7 @@ pairwise-masked secure aggregation and a hash-based accumulator.
 | Fragmentation (§6.3) | 64-byte fragments, out-of-order reassembly, duplicate/conflict checks, object-level Ascon-Hash256 validation |
 | MPC aggregation (§8) | Pairwise and self masking, 32-bit modular vectors, Shamir GF(2^8) sharing, signed survivor roster, fail-closed threshold, complete dropout-edge enforcement, range-check and clip utilities |
 | Accumulator (§9) | Domain-separated Merkle tree, chained epoch digest, membership witnesses, adjacency-based non-membership witnesses |
-| Aggregator/GW (§10) | Epoch state machine, signed attestation, gateway membership/threshold/dimension/replay policy |
+| Aggregator/GW (§10) | Epoch state machine, signed attestation, gateway membership/threshold/dimension/replay policy, Tokio/Axum JSON control plane |
 | Persistence (§10.2) | Hardware-authenticated hash-chain journal, disruption-safe A/B slots, monotonic epoch/version floors, boot recovery proofs, and verified reset key erasure |
 | Embedded core | Independent allocation-free `no_std` crate with fixed-capacity frames, replay state, TRNG health tests, opaque protected-key handles, and Zephyr/RIOT adapter contracts |
 | Revocation & rejoin | Epoch-scoped revocation list distribution, max CRL size, offline-sensor policy, make-before-break rekey wired to management message profile (ManagementPayload) |
@@ -29,11 +40,12 @@ and the design's epoch/rekey bounds.
 
 ```sh
 cargo fmt --check
-cargo test --all-features --offline
-cargo clippy --all-targets --all-features --offline -- -D warnings
-cargo run --release --offline
+cargo test --workspace --all-features --offline
+cargo clippy --workspace --all-targets --all-features --offline -- -D warnings
+cargo run -p garudanet --release --offline --bin garudanet
 cargo test -p garudanet-core --all-features --offline
 cargo check -p garudanet-core --all-features --offline
+npm --prefix frontend run build
 ```
 
 The demo executes a real ML-KEM-512 round trip and ML-DSA-44 signed aggregate,
@@ -57,7 +69,7 @@ rejects tampering and replay, reconstructs the threshold masks, verifies the
 ML-DSA-44 attestation and both Merkle witnesses, and releases only the aggregate.
 
 ```sh
-cargo run --release --offline --example two_node_gateway
+cargo run -p garudanet --release --offline --example two_node_gateway
 ```
 
 Expected aggregate for node readings `[21, 55]` and `[24, 60]`:
@@ -68,7 +80,7 @@ gateway released aggregate: [45, 115]
 
 ## Physical compromise, recovery, and updates
 
-`src/persistence.rs` authenticates every record with a hardware-held keyed hash
+`backend/src/persistence.rs` authenticates every record with a hardware-held keyed hash
 over the preceding tag, so deletion, reordering, and rewriting fail recovery.
 Durable state alternates between authenticated A/B slots. Boot selects the
 newest valid generation only when its epoch, firmware, and configuration are
@@ -99,6 +111,33 @@ code-size evidence.
 | External review checklist | `security/external-review-checklist.md` |
 | Scalability analysis | `security/scalability-analysis.md` |
 | Fuzz targets (5) | `fuzz/fuzz_targets/` |
+
+## Full-stack development
+
+Install the frontend once, then start each service in its own terminal:
+
+```sh
+npm install
+scripts/start-backend.sh
+scripts/start-frontend.sh
+```
+
+The Vite console is available at `http://127.0.0.1:5173` and proxies `/api`
+to the Axum gateway at `http://127.0.0.1:8080`. Build the frontend with
+`npm --prefix frontend run build`; Axum serves that production build from the
+same origin when `GARUDANET_WEB_DIR=frontend/dist`.
+
+Primary API endpoints:
+
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| GET | `/health/live`, `/health/ready` | Process liveness/readiness |
+| GET | `/api/v1/overview` | Network summary and latest verified run |
+| GET | `/api/v1/topology` | Nodes, protected links, roles, and credentials |
+| GET | `/api/v1/security` | Evidence-labelled security control posture |
+| GET | `/api/v1/config` | Normative profile and embedded limits |
+| GET | `/api/v1/runs` | Bounded secure-transaction history |
+| POST | `/api/v1/demo/run` | Execute the real PQC/Ascon two-node transaction |
 
 ## Deployment boundary
 
