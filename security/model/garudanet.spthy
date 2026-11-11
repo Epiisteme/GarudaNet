@@ -1,102 +1,300 @@
 theory GarudaNet
 begin
 
-builtins: hashing, symmetric-encryption, signing
+builtins: hashing, asymmetric-encryption, symmetric-encryption, signing
 
 functions: kdf/3
 
-/* Abstract symbolic model of the concrete M1-M4 join, authenticated policy,
- * atomic epoch transition and post-compromise fresh-secret recovery. */
+/*
+ * Symbolic model of the serialized GarudaNet M1-M4 authenticated join.
+ *
+ * Every wire message crosses Out/In and is therefore under full Dolev-Yao
+ * attacker control. ML-KEM encapsulation is abstracted as asymmetric
+ * encryption to an ephemeral sensor key. ML-DSA certificates and transcript
+ * signatures use the signing theory, while Ascon key confirmation uses the
+ * symmetric-encryption theory. The model proves the protocol construction;
+ * it does not prove computational security of ML-KEM, ML-DSA or Ascon.
+ */
 
-rule ProvisionNode:
-  [ Fr(~nsk) ]
-  --[ ProvisionedNode($N) ]->
-  [ !NodeCredential($N, ~nsk), Out(pk(~nsk)) ]
+restriction Equality:
+  "All x y #i. Eq(x,y)@i ==> x = y"
 
-rule ProvisionGateway:
-  [ Fr(~gsk) ]
-  --[ ProvisionedGateway($G) ]->
-  [ !GatewayCredential($G, ~gsk), Out(pk(~gsk)) ]
+restriction Inequality:
+  "All x #i. Neq(x,x)@i ==> F"
 
-rule AuthenticatedJoin:
-  [ !NodeCredential($N, nsk), !GatewayCredential($G, gsk),
-    Fr(~kem), Fr(~transcript) ]
-  --[ Running($N, $G, kdf(~kem, ~transcript, 'suite_0001')),
-      SuiteAccepted($N, $G, 'suite_0001') ]->
-  [ Pending($N, $G, kdf(~kem, ~transcript, 'suite_0001'), ~transcript),
-    Out(<$N, $G, ~transcript, sign(~transcript, nsk),
-         sign(~transcript, gsk)>) ]
+restriction UniqueSetup:
+  "All #i #j. Setup()@i & Setup()@j ==> #i = #j"
 
-rule MutualConfirmation:
-  [ Pending($N, $G, key, transcript) ]
-  --[ Commit($N, $G, key), Secret(key),
-      Agreement($N, $G, transcript) ]->
-  [ Session($N, $G, key),
-    Out(senc(<'finished', transcript>, key)) ]
-
-rule UseSequenceOnce:
-  [ Session($N, $G, key), Fr(~sequence) ]
-  --[ AcceptedFrame($N, $G, key, ~sequence) ]->
-  [ Session($N, $G, key), Consumed($N, $G, ~sequence),
-    Out(senc(<~sequence, 'reading'>, key)) ]
-
-rule RejectReplay:
-  [ Session($N, $G, key), Consumed($N, $G, sequence),
-    In(senc(<sequence, payload>, key)) ]
-  --[ ReplayRejected($N, $G, sequence) ]->
-  [ Session($N, $G, key), Consumed($N, $G, sequence) ]
-
-rule RejectDowngrade:
-  [ !NodeCredential($N, nsk), !GatewayCredential($G, gsk),
-    In(<'join', suite>) ]
-  --[ DowngradeRejected($N, $G, suite) ]->
-  [ ]
-
-rule BeginRekey:
-  [ Session($N, $G, old), Fr(~fresh_pq), Fr(~next_transcript) ]
-  --[ RekeyPrepared($N, $G, old,
-        kdf(~fresh_pq, ~next_transcript, 'suite_0001')) ]->
-  [ RekeySlot($N, $G, old,
-      kdf(~fresh_pq, ~next_transcript, 'suite_0001')) ]
-
-rule CommitRekey:
-  [ RekeySlot($N, $G, old, fresh) ]
-  --[ RekeyCommitted($N, $G, old, fresh), Secret(fresh) ]->
-  [ Session($N, $G, fresh), Erased(old) ]
-
-rule CrashBeforeCommit:
-  [ RekeySlot($N, $G, old, fresh) ]
-  --[ CrashRecoveredOld($N, $G, old) ]->
-  [ Session($N, $G, old) ]
-
-rule CompromiseOldSession:
-  [ Session($N, $G, old) ]
-  --[ Compromise($N, old) ]->
-  [ Out(old) ]
-
-lemma mutual_agreement:
-  "All N G key #i. Commit(N,G,key)@i
-   ==> (Ex transcript #j. Agreement(N,G,transcript)@j & #j = #i)"
-
-lemma accepted_suite_is_normative:
-  "All N G suite #i. SuiteAccepted(N,G,suite)@i
-   ==> suite = 'suite_0001'"
-
-lemma replay_is_not_accepted_twice:
-  "All N G key sequence #i #j.
-     AcceptedFrame(N,G,key,sequence)@i
-   & AcceptedFrame(N,G,key,sequence)@j
+restriction UniqueEphemeralReveal:
+  "All sensor_nonce #i #j.
+     EphemeralKeyReveal(sensor_nonce)@i
+   & EphemeralKeyReveal(sensor_nonce)@j
    ==> #i = #j"
 
-lemma fresh_rekey_differs:
-  "All N G old fresh #i. RekeyCommitted(N,G,old,fresh)@i
-   ==> not(old = fresh)"
+/* Verified erasure is the model boundary: after the M2 transition has
+ * attested destruction, the ephemeral private key can no longer be exposed. */
+restriction NoRevealAfterErasure:
+  "All sensor_nonce #erased #revealed.
+     EphemeralKeyErased(sensor_nonce)@erased
+   & EphemeralKeyReveal(sensor_nonce)@revealed
+   ==> #revealed < #erased"
 
-lemma post_compromise_recovery:
-  "All N G old fresh #commit #compromise.
-     RekeyCommitted(N,G,old,fresh)@commit
-   & Compromise(N,old)@compromise
-   & #commit < #compromise
-   ==> not(Ex #learn. K(fresh)@learn)"
+rule Setup:
+  let
+    sensor_cert = <'certificate', 'sensor-01', 'sensor', pk(~sensor_sk),
+                   'valid-from-0', 'valid-until-100'>
+    gateway_cert = <'certificate', 'gateway-01', 'gateway', pk(~gateway_sk),
+                    'valid-from-0', 'valid-until-100'>
+    sensor_cert_sig = sign(sensor_cert, ~pa_sk)
+    gateway_cert_sig = sign(gateway_cert, ~pa_sk)
+  in
+  [ Fr(~pa_sk), Fr(~sensor_sk), Fr(~gateway_sk) ]
+  --[ Setup() ]->
+  [ !PaCredential(~pa_sk),
+    !PaPublicKey(pk(~pa_sk)),
+    !SensorCredential(~sensor_sk, sensor_cert, sensor_cert_sig),
+    !GatewayCredential(~gateway_sk, gateway_cert, gateway_cert_sig),
+    Out(pk(~pa_sk)),
+    Out(pk(~sensor_sk)),
+    Out(pk(~gateway_sk)),
+    Out(<sensor_cert, sensor_cert_sig>),
+    Out(<gateway_cert, gateway_cert_sig>) ]
+
+/* M1: sensor certificate, ephemeral ML-KEM public key, nonce and suite. */
+rule SensorSendM1:
+  let
+    m1 = <'M1', sensor_cert, sensor_cert_sig, pk(~kem_sk),
+          ~sensor_nonce, 'suite-0001'>
+  in
+  [ !SensorCredential(sensor_sk, sensor_cert, sensor_cert_sig),
+    In('start-join'), Fr(~kem_sk), Fr(~sensor_nonce) ]
+  --[ SensorStarted(~sensor_nonce),
+      SensorSentM1(~sensor_nonce, m1) ]->
+  [ StSensorWaitM2(~sensor_nonce, sensor_sk, ~kem_sk, m1),
+    !EphemeralKemKey(~sensor_nonce, ~kem_sk),
+    Out(m1) ]
+
+/*
+ * M2: the gateway validates the PA-signed sensor credential and normative
+ * suite, encapsulates a fresh KEM secret, binds every negotiated field into
+ * the transcript and signs that transcript.
+ */
+rule GatewayReceiveM1SendM2:
+  let
+    sensor_cert = <'certificate', 'sensor-01', 'sensor', sensor_pk,
+                   'valid-from-0', 'valid-until-100'>
+    m1 = <'M1', sensor_cert, sensor_cert_sig, ephemeral_pk,
+          sensor_nonce, 'suite-0001'>
+    parameters = <'parameters', 'cluster-1', 'threshold-22',
+                  'dimensions-4', 'suite-0001'>
+    kem_ciphertext = aenc(~shared_secret, ephemeral_pk)
+    transcript = h(<'EPICWSN-v1/join-transcript', m1, kem_ciphertext,
+                     gateway_cert, gateway_cert_sig, parameters>)
+    uplink_key = kdf(~shared_secret, transcript, 'link-up')
+    downlink_key = kdf(~shared_secret, transcript, 'link-down')
+    m2 = <'M2', kem_ciphertext, gateway_cert, gateway_cert_sig,
+          parameters, sign(transcript, gateway_sk)>
+  in
+  [ !PaPublicKey(pa_pk),
+    !GatewayCredential(gateway_sk, gateway_cert, gateway_cert_sig),
+    In(m1), Fr(~shared_secret) ]
+  --[ Eq(verify(sensor_cert_sig, sensor_cert, pa_pk), true),
+      GatewayAcceptedSuite(sensor_nonce, 'suite-0001'),
+      GatewaySentM2(sensor_nonce, transcript, uplink_key, downlink_key) ]->
+  [ StGatewayWaitM3(sensor_nonce, sensor_pk, transcript,
+                    uplink_key, downlink_key),
+    Out(m2) ]
+
+/*
+ * M3: the sensor validates the PA-signed gateway credential and gateway
+ * transcript signature, decapsulates, signs the confirmation transcript and
+ * proves possession of the derived uplink key.
+ */
+rule SensorReceiveM2SendM3:
+  let
+    gateway_cert = <'certificate', 'gateway-01', 'gateway', gateway_pk,
+                    'valid-from-0', 'valid-until-100'>
+    parameters = <'parameters', 'cluster-1', 'threshold-22',
+                  'dimensions-4', 'suite-0001'>
+    kem_ciphertext = aenc(shared_secret, pk(kem_sk))
+    transcript = h(<'EPICWSN-v1/join-transcript', m1, kem_ciphertext,
+                     gateway_cert, gateway_cert_sig, parameters>)
+    uplink_key = kdf(shared_secret, transcript, 'link-up')
+    downlink_key = kdf(shared_secret, transcript, 'link-down')
+    confirmation = h(<'EPICWSN-v1/join-confirmation', transcript>)
+    m2 = <'M2', kem_ciphertext, gateway_cert, gateway_cert_sig,
+          parameters, gateway_transcript_sig>
+    m3 = <'M3', sign(confirmation, sensor_sk),
+          senc(<'EPICWSN-v1/finished', transcript>, uplink_key)>
+  in
+  [ !PaPublicKey(pa_pk),
+    StSensorWaitM2(sensor_nonce, sensor_sk, kem_sk, m1),
+    !EphemeralKemKey(sensor_nonce, kem_sk),
+    In(m2) ]
+  --[ Eq(verify(gateway_cert_sig, gateway_cert, pa_pk), true),
+      Eq(verify(gateway_transcript_sig, transcript, gateway_pk), true),
+      EphemeralKeyErased(sensor_nonce),
+      SensorAuthenticatedGateway(sensor_nonce, transcript),
+      SensorSentM3(sensor_nonce, transcript, uplink_key, downlink_key) ]->
+  [ StSensorWaitM4(sensor_nonce, transcript, uplink_key, downlink_key),
+    Out(m3) ]
+
+/*
+ * M4: the gateway validates both the sensor transcript signature and the
+ * encrypted Finished value before committing. It then returns a roster
+ * acknowledgement protected under the independently derived downlink key.
+ */
+rule GatewayReceiveM3SendM4:
+  let
+    confirmation = h(<'EPICWSN-v1/join-confirmation', transcript>)
+    m3 = <'M3', sensor_confirmation_sig, encrypted_finished>
+    m4 = <'M4',
+          senc(<'EPICWSN-v1/roster-confirmed', transcript>, downlink_key)>
+  in
+  [ StGatewayWaitM3(sensor_nonce, sensor_pk, transcript,
+                    uplink_key, downlink_key),
+    In(m3) ]
+  --[ Eq(verify(sensor_confirmation_sig, confirmation, sensor_pk), true),
+      Eq(sdec(encrypted_finished, uplink_key),
+         <'EPICWSN-v1/finished', transcript>),
+      GatewayCommit(sensor_nonce, transcript, uplink_key, downlink_key) ]->
+  [ !GatewaySession(sensor_nonce, transcript, uplink_key, downlink_key),
+    Out(m4) ]
+
+rule SensorReceiveM4Commit:
+  let
+    m4 = <'M4', encrypted_roster_ack>
+  in
+  [ StSensorWaitM4(sensor_nonce, transcript, uplink_key, downlink_key),
+    In(m4) ]
+  --[ Eq(sdec(encrypted_roster_ack, downlink_key),
+         <'EPICWSN-v1/roster-confirmed', transcript>),
+      SensorCommit(sensor_nonce, transcript, uplink_key, downlink_key) ]->
+  [ !SensorSession(sensor_nonce, transcript, uplink_key, downlink_key) ]
+
+/* A valid PA-signed M1 that proposes any other suite is rejected. */
+rule RejectSuiteDowngrade:
+  let
+    sensor_cert = <'certificate', 'sensor-01', 'sensor', sensor_pk,
+                   'valid-from-0', 'valid-until-100'>
+    m1 = <'M1', sensor_cert, sensor_cert_sig, ephemeral_pk,
+          sensor_nonce, proposed_suite>
+  in
+  [ !PaPublicKey(pa_pk), In(m1) ]
+  --[ Eq(verify(sensor_cert_sig, sensor_cert, pa_pk), true),
+      Neq(proposed_suite, 'suite-0001'),
+      DowngradeRejected(sensor_nonce, proposed_suite) ]->
+  [ ]
+
+/* Explicit compromise rules make authentication and secrecy assumptions
+ * visible in the lemmas instead of silently excluding compromise traces. */
+rule RevealProvisioningAuthority:
+  [ !PaCredential(pa_sk) ]
+  --[ LongTermKeyReveal('pa') ]->
+  [ Out(pa_sk) ]
+
+rule RevealSensorSigningKey:
+  [ !SensorCredential(sensor_sk, sensor_cert, sensor_cert_sig) ]
+  --[ LongTermKeyReveal('sensor-01') ]->
+  [ Out(sensor_sk) ]
+
+rule RevealGatewaySigningKey:
+  [ !GatewayCredential(gateway_sk, gateway_cert, gateway_cert_sig) ]
+  --[ LongTermKeyReveal('gateway-01') ]->
+  [ Out(gateway_sk) ]
+
+rule RevealEphemeralKemKey:
+  [ !EphemeralKemKey(sensor_nonce, kem_sk) ]
+  --[ EphemeralKeyReveal(sensor_nonce) ]->
+  [ Out(kem_sk) ]
+
+/* Non-vacuity: an honest M1-M4 execution reaches mutual confirmation. */
+lemma honest_join_is_executable:
+  exists-trace
+  "Ex sensor_nonce transcript uplink_key downlink_key #g #s.
+     GatewayCommit(sensor_nonce, transcript, uplink_key, downlink_key)@g
+   & SensorCommit(sensor_nonce, transcript, uplink_key, downlink_key)@s
+   & #g < #s"
+
+lemma downgrade_rejection_is_executable:
+  exists-trace
+  "Ex sensor_nonce suite #i.
+     DowngradeRejected(sensor_nonce, suite)@i"
+
+/* Authentication: acceptance requires a matching peer run unless a relevant
+ * credential was already compromised. */
+lemma gateway_authenticates_sensor:
+  "All sensor_nonce transcript uplink_key downlink_key #i.
+     GatewayCommit(sensor_nonce, transcript, uplink_key, downlink_key)@i
+   ==> (Ex #j.
+          SensorSentM3(sensor_nonce, transcript, uplink_key, downlink_key)@j
+        & #j < #i)
+     | (Ex #r. LongTermKeyReveal('sensor-01')@r & #r < #i)
+     | (Ex #r. LongTermKeyReveal('pa')@r & #r < #i)"
+
+lemma sensor_authenticates_gateway:
+  "All sensor_nonce transcript uplink_key downlink_key #i.
+     SensorCommit(sensor_nonce, transcript, uplink_key, downlink_key)@i
+   ==> (Ex #j.
+          GatewayCommit(sensor_nonce, transcript, uplink_key, downlink_key)@j
+        & #j < #i)
+     | (Ex #r. LongTermKeyReveal('gateway-01')@r & #r < #i)
+     | (Ex #r. LongTermKeyReveal('pa')@r & #r < #i)
+     | (Ex #r. EphemeralKeyReveal(sensor_nonce)@r & #r < #i)"
+
+/* Injectivity excludes successful replay of an accepted transcript at either
+ * endpoint. Fresh KEM encapsulation and linear pending states provide the
+ * protocol-level uniqueness argument. */
+lemma gateway_commit_is_injective:
+  "All sensor_nonce transcript uplink_key downlink_key #i #j.
+     GatewayCommit(sensor_nonce, transcript, uplink_key, downlink_key)@i
+   & GatewayCommit(sensor_nonce, transcript, uplink_key, downlink_key)@j
+   ==> #i = #j"
+
+lemma sensor_commit_is_injective:
+  "All sensor_nonce transcript uplink_key downlink_key #i #j.
+     SensorCommit(sensor_nonce, transcript, uplink_key, downlink_key)@i
+   & SensorCommit(sensor_nonce, transcript, uplink_key, downlink_key)@j
+   ==> #i = #j"
+
+/* Negotiation integrity: only the normative suite can reach M2. */
+lemma accepted_suite_is_normative:
+  "All sensor_nonce suite #i.
+     GatewayAcceptedSuite(sensor_nonce, suite)@i
+   ==> suite = 'suite-0001'"
+
+/* The private ML-KEM key is consumed and erased in the same transition that
+ * produces M3, so it cannot be revealed during the M3-M4 interval. */
+lemma ephemeral_key_erased_before_m3:
+  "All sensor_nonce transcript uplink_key downlink_key #i.
+     SensorSentM3(sensor_nonce, transcript, uplink_key, downlink_key)@i
+   ==> EphemeralKeyErased(sensor_nonce)@i"
+
+lemma no_ephemeral_key_reveal_during_m3_m4:
+  "All sensor_nonce transcript uplink_key downlink_key #m3 #reveal.
+     SensorSentM3(sensor_nonce, transcript, uplink_key, downlink_key)@m3
+   & EphemeralKeyReveal(sensor_nonce)@reveal
+   ==> #reveal < #m3"
+
+/* Secrecy is claimed for uncompromised runs. Signing-key compromise before
+ * acceptance enables impersonation; ephemeral KEM-key compromise at any time
+ * reveals the encapsulated secret and is therefore stated separately. */
+lemma sensor_session_keys_are_secret:
+  "All sensor_nonce transcript uplink_key downlink_key #i.
+     SensorCommit(sensor_nonce, transcript, uplink_key, downlink_key)@i
+   ==> ((not (Ex #j. K(uplink_key)@j))
+      & (not (Ex #k. K(downlink_key)@k)))
+     | (Ex #r. LongTermKeyReveal('gateway-01')@r & #r < #i)
+     | (Ex #r. LongTermKeyReveal('pa')@r & #r < #i)
+     | (Ex #r. EphemeralKeyReveal(sensor_nonce)@r)"
+
+lemma gateway_session_keys_are_secret:
+  "All sensor_nonce transcript uplink_key downlink_key #i.
+     GatewayCommit(sensor_nonce, transcript, uplink_key, downlink_key)@i
+   ==> ((not (Ex #j. K(uplink_key)@j))
+      & (not (Ex #k. K(downlink_key)@k)))
+     | (Ex #r. LongTermKeyReveal('sensor-01')@r & #r < #i)
+     | (Ex #r. LongTermKeyReveal('pa')@r & #r < #i)
+     | (Ex #r. EphemeralKeyReveal(sensor_nonce)@r)"
 
 end

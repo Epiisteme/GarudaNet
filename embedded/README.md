@@ -7,11 +7,18 @@ filesystem, `Vec`, or map dependency.
 
 The application supplies implementations of `Radio`, `RawEntropy`,
 `AtomicSlots`, `MonotonicStorage`, `ProtectedKeyStore`,
+`ProtectedKemStore`,
 `SecureDebugLifecycle`, `FaultMonitor`, `RemoteAttestor`, and `TraceTrigger`.
 Key operations use
 opaque handles so an MPU/TrustZone service or secure element never returns root
 or epoch keys to unprivileged protocol memory. `HealthTestedTrng` applies
 continuous repetition and adaptive bit-count tests before entropy is consumed.
+
+`ProtectedKemStore` generates ML-KEM-512 keys inside the protected boundary,
+exports only the 800-byte public key, and returns opaque uplink/downlink key
+handles after decapsulation and transcript-bound derivation. Embedded join code
+must call `decapsulate_derive_and_erase`; it erases and verifies the ephemeral
+handle on both success and failure before M3 may be transmitted.
 
 ## Zephyr
 

@@ -1,0 +1,262 @@
+theory GarudaNet_Adversarial
+begin
+
+builtins: hashing, symmetric-encryption, signing
+
+/*
+ * Bounded policy-level refinement of the M1-M4 join. Cryptographic secrecy is
+ * proved in garudanet.spthy; this theory isolates active downgrade, replay and
+ * time-ordered revocation reasoning so each rejection path is executable and
+ * the state space remains auditable.
+ */
+
+restriction Equality:
+  "All x y #i. Eq(x,y)@i ==> x = y"
+
+restriction Inequality:
+  "All x #i. Neq(x,x)@i ==> F"
+
+restriction UniqueSetup:
+  "All #i #j. Setup()@i & Setup()@j ==> #i = #j"
+
+rule Setup:
+  let
+    sensor_cert = <'certificate', 'sensor-01', pk(~sensor_sk)>
+    gateway_cert = <'certificate', 'gateway-01', pk(~gateway_sk)>
+    sensor_cert_sig = sign(sensor_cert, ~pa_sk)
+    gateway_cert_sig = sign(gateway_cert, ~pa_sk)
+  in
+  [ Fr(~pa_sk), Fr(~sensor_sk), Fr(~gateway_sk) ]
+  --[ Setup() ]->
+  [ !PaPublicKey(pk(~pa_sk)),
+    !SensorCredential(~sensor_sk, sensor_cert, sensor_cert_sig),
+    !GatewayCredential(~gateway_sk, gateway_cert, gateway_cert_sig),
+    SensorAdmission(sensor_cert), GatewayAdmission(gateway_cert),
+    StartPermit(), GatewayAcceptPermit(),
+    RequestDowngradePermit(), ResponseDowngradePermit(),
+    RevokedSensorRejectPermit(), RevokedGatewayRejectPermit(),
+    GatewayReplayPermit(), SensorReplayPermit(),
+    Out(<sensor_cert, sensor_cert_sig>),
+    Out(<gateway_cert, gateway_cert_sig>) ]
+
+rule SensorSendM1:
+  let
+    m1 = <'M1', sensor_cert, sensor_cert_sig,
+          ~sensor_nonce, 'suite-0001'>
+  in
+  [ !SensorCredential(sensor_sk, sensor_cert, sensor_cert_sig),
+    StartPermit(), Fr(~sensor_nonce) ]
+  --[ SensorSentM1(~sensor_nonce, m1) ]->
+  [ StSensorWaitM2(~sensor_nonce, sensor_sk, m1), Out(m1) ]
+
+rule GatewayReceiveM1SendM2:
+  let
+    sensor_cert = <'certificate', 'sensor-01', sensor_pk>
+    m1 = <'M1', sensor_cert, sensor_cert_sig,
+          sensor_nonce, 'suite-0001'>
+    transcript = h(<'join', m1, ~gateway_nonce, 'suite-0001'>)
+    m2 = <'M2', gateway_cert, gateway_cert_sig, ~gateway_nonce,
+          'suite-0001', sign(transcript, gateway_sk),
+          senc(<'gateway-finished', transcript>, ~downlink)>
+  in
+  [ !PaPublicKey(pa_pk),
+    !GatewayCredential(gateway_sk, gateway_cert, gateway_cert_sig),
+    SensorAdmission(sensor_cert), GatewayAcceptPermit(),
+    In(m1), Fr(~gateway_nonce), Fr(~uplink), Fr(~downlink) ]
+  --[ Eq(verify(sensor_cert_sig, sensor_cert, pa_pk), true),
+      GatewayAcceptedSuite(sensor_nonce, 'suite-0001'),
+      GatewaySentM2(sensor_nonce, transcript, ~uplink, ~downlink) ]->
+  [ StGatewayWaitM3(sensor_nonce, sensor_pk, transcript,
+                    ~uplink, ~downlink),
+    DerivedKeysForSensor(transcript, ~uplink, ~downlink),
+    SensorAdmission(sensor_cert), Out(m2) ]
+
+rule SensorReceiveM2SendM3:
+  let
+    gateway_cert = <'certificate', 'gateway-01', gateway_pk>
+    transcript = h(<'join', m1, gateway_nonce, 'suite-0001'>)
+    m2 = <'M2', gateway_cert, gateway_cert_sig, gateway_nonce,
+          'suite-0001', gateway_sig, encrypted_gateway_finished>
+    m3 = <'M3', sign(h(<'confirm', transcript>), sensor_sk),
+          senc(<'sensor-finished', transcript>, uplink)>
+  in
+  [ !PaPublicKey(pa_pk),
+    StSensorWaitM2(sensor_nonce, sensor_sk, m1),
+    GatewayAdmission(gateway_cert), In(m2),
+    DerivedKeysForSensor(transcript, uplink, downlink) ]
+  --[ Eq(verify(gateway_cert_sig, gateway_cert, pa_pk), true),
+      Eq(verify(gateway_sig, transcript, gateway_pk), true),
+      Eq(sdec(encrypted_gateway_finished, downlink),
+         <'gateway-finished', transcript>),
+      SensorAcceptedSuite(sensor_nonce, 'suite-0001'),
+      SensorSentM3(sensor_nonce, transcript, uplink, downlink, m3) ]->
+  [ StSensorWaitM4(sensor_nonce, transcript, uplink, downlink),
+    GatewayAdmission(gateway_cert), Out(m3) ]
+
+rule GatewayReceiveM3SendM4:
+  let
+    m3 = <'M3', sensor_sig, encrypted_finished>
+    m4 = <'M4', senc(<'roster-confirmed', transcript>, downlink)>
+  in
+  [ StGatewayWaitM3(sensor_nonce, sensor_pk, transcript, uplink, downlink),
+    In(m3) ]
+  --[ Eq(verify(sensor_sig, h(<'confirm', transcript>), sensor_pk), true),
+      Eq(sdec(encrypted_finished, uplink), <'sensor-finished', transcript>),
+      GatewayCommit(sensor_nonce, transcript, uplink, downlink) ]->
+  [ !ConsumedGatewayM3(sensor_nonce, transcript, m3), Out(m4) ]
+
+rule SensorReceiveM4Commit:
+  let m4 = <'M4', encrypted_ack> in
+  [ StSensorWaitM4(sensor_nonce, transcript, uplink, downlink), In(m4) ]
+  --[ Eq(sdec(encrypted_ack, downlink), <'roster-confirmed', transcript>),
+      SensorCommit(sensor_nonce, transcript, uplink, downlink) ]->
+  [ !ConsumedSensorM4(sensor_nonce, transcript, m4) ]
+
+rule RejectRequestDowngrade:
+  let
+    sensor_cert = <'certificate', 'sensor-01', sensor_pk>
+    m1 = <'M1', sensor_cert, sensor_cert_sig,
+          sensor_nonce, proposed_suite>
+  in
+  [ !PaPublicKey(pa_pk), RequestDowngradePermit(), In(m1) ]
+  --[ Eq(verify(sensor_cert_sig, sensor_cert, pa_pk), true),
+      Neq(proposed_suite, 'suite-0001'),
+      RequestDowngradeRejected(sensor_nonce, proposed_suite) ]->
+  [ ]
+
+rule RejectResponseDowngrade:
+  let
+    m2 = <'M2', gateway_cert, gateway_cert_sig, gateway_nonce,
+          proposed_suite, gateway_sig, encrypted_finished>
+  in
+  [ StSensorWaitM2(sensor_nonce, sensor_sk, m1),
+    ResponseDowngradePermit(), In(m2) ]
+  --[ Neq(proposed_suite, 'suite-0001'),
+      ResponseDowngradeRejected(sensor_nonce, proposed_suite) ]->
+  [ StSensorWaitM2(sensor_nonce, sensor_sk, m1) ]
+
+rule RevokeSensorCredential:
+  [ SensorAdmission(sensor_cert) ]
+  --[ SensorCredentialRevoked('sensor-01') ]->
+  [ !SensorRevoked(sensor_cert) ]
+
+rule RevokeGatewayCredential:
+  [ GatewayAdmission(gateway_cert) ]
+  --[ GatewayCredentialRevoked('gateway-01') ]->
+  [ !GatewayRevoked(gateway_cert) ]
+
+rule RejectRevokedSensorM1:
+  let
+    sensor_cert = <'certificate', 'sensor-01', sensor_pk>
+    m1 = <'M1', sensor_cert, sensor_cert_sig, sensor_nonce, suite>
+  in
+  [ !PaPublicKey(pa_pk), !SensorRevoked(sensor_cert),
+    RevokedSensorRejectPermit(), In(m1) ]
+  --[ Eq(verify(sensor_cert_sig, sensor_cert, pa_pk), true),
+      RevokedSensorRejected(sensor_nonce) ]->
+  [ ]
+
+rule RejectRevokedGatewayM2:
+  let
+    gateway_cert = <'certificate', 'gateway-01', gateway_pk>
+    m2 = <'M2', gateway_cert, gateway_cert_sig, gateway_nonce,
+          suite, gateway_sig, encrypted_finished>
+  in
+  [ !GatewayRevoked(gateway_cert),
+    StSensorWaitM2(sensor_nonce, sensor_sk, m1),
+    RevokedGatewayRejectPermit(), In(m2) ]
+  --[ RevokedGatewayRejected(sensor_nonce) ]->
+  [ StSensorWaitM2(sensor_nonce, sensor_sk, m1) ]
+
+rule RejectReplayedM3:
+  [ !ConsumedGatewayM3(sensor_nonce, transcript, m3),
+    GatewayReplayPermit(), In(m3) ]
+  --[ GatewayReplayRejected(sensor_nonce, transcript) ]->
+  [ ]
+
+rule RejectReplayedM4:
+  [ !ConsumedSensorM4(sensor_nonce, transcript, m4),
+    SensorReplayPermit(), In(m4) ]
+  --[ SensorReplayRejected(sensor_nonce, transcript) ]->
+  [ ]
+
+lemma honest_join_is_executable:
+  exists-trace
+  "Ex sensor_nonce transcript uplink downlink #g #s.
+     GatewayCommit(sensor_nonce, transcript, uplink, downlink)@g
+   & SensorCommit(sensor_nonce, transcript, uplink, downlink)@s
+   & #g < #s"
+
+lemma gateway_replay_rejection_is_executable:
+  exists-trace
+  "Ex sensor_nonce transcript uplink downlink #g #r.
+     GatewayCommit(sensor_nonce, transcript, uplink, downlink)@g
+   & GatewayReplayRejected(sensor_nonce, transcript)@r
+   & #g < #r"
+
+lemma sensor_replay_rejection_is_executable:
+  exists-trace
+  "Ex sensor_nonce transcript uplink downlink #s #r.
+     SensorCommit(sensor_nonce, transcript, uplink, downlink)@s
+   & SensorReplayRejected(sensor_nonce, transcript)@r
+   & #s < #r"
+
+lemma request_downgrade_rejection_is_executable:
+  exists-trace
+  "Ex sensor_nonce suite #i.
+     RequestDowngradeRejected(sensor_nonce, suite)@i"
+
+lemma response_downgrade_rejection_is_executable:
+  exists-trace
+  "Ex sensor_nonce suite #i.
+     ResponseDowngradeRejected(sensor_nonce, suite)@i"
+
+lemma sensor_revocation_rejection_is_executable:
+  exists-trace
+  "Ex sensor_nonce #r #j.
+     SensorCredentialRevoked('sensor-01')@r
+   & RevokedSensorRejected(sensor_nonce)@j
+   & #r < #j"
+
+lemma gateway_revocation_rejection_is_executable:
+  exists-trace
+  "Ex sensor_nonce #r #j.
+     GatewayCredentialRevoked('gateway-01')@r
+   & RevokedGatewayRejected(sensor_nonce)@j
+   & #r < #j"
+
+lemma gateway_accepts_only_normative_suite:
+  "All sensor_nonce suite #i.
+     GatewayAcceptedSuite(sensor_nonce, suite)@i
+   ==> suite = 'suite-0001'"
+
+lemma sensor_accepts_only_normative_suite:
+  "All sensor_nonce suite #i.
+     SensorAcceptedSuite(sensor_nonce, suite)@i
+   ==> suite = 'suite-0001'"
+
+lemma gateway_commit_is_injective:
+  "All sensor_nonce transcript uplink downlink #i #j.
+     GatewayCommit(sensor_nonce, transcript, uplink, downlink)@i
+   & GatewayCommit(sensor_nonce, transcript, uplink, downlink)@j
+   ==> #i = #j"
+
+lemma sensor_commit_is_injective:
+  "All sensor_nonce transcript uplink downlink #i #j.
+     SensorCommit(sensor_nonce, transcript, uplink, downlink)@i
+   & SensorCommit(sensor_nonce, transcript, uplink, downlink)@j
+   ==> #i = #j"
+
+lemma revoked_sensor_cannot_be_accepted_after_revocation:
+  "All sensor_nonce transcript uplink downlink #r #a.
+     SensorCredentialRevoked('sensor-01')@r
+   & GatewaySentM2(sensor_nonce, transcript, uplink, downlink)@a
+   ==> #a < #r"
+
+lemma revoked_gateway_cannot_be_accepted_after_revocation:
+  "All sensor_nonce transcript uplink downlink m3 #r #a.
+     GatewayCredentialRevoked('gateway-01')@r
+   & SensorSentM3(sensor_nonce, transcript, uplink, downlink, m3)@a
+   ==> #a < #r"
+
+end

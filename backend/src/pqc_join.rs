@@ -95,7 +95,7 @@ impl SensorJoin {
         let decapsulator = MlKem512Decapsulator::generate();
         let request = JoinRequest {
             certificate,
-            ephemeral_kem_public_key: decapsulator.public_key_bytes(),
+            ephemeral_kem_public_key: decapsulator.public_key_bytes()?,
             nonce: nonce_value,
             requested_suite,
         };
@@ -110,7 +110,7 @@ impl SensorJoin {
     }
 
     pub fn handle_response(
-        self,
+        mut self,
         response_wire: &[u8],
         epoch: Epoch,
         revoked: &BTreeSet<NodeId>,
@@ -133,7 +133,14 @@ impl SensorJoin {
             &gateway_verifier,
             DeviceRole::Gateway,
         )?;
-        let shared_secret = self.decapsulator.decapsulate(&response.kem_ciphertext)?;
+        // The ephemeral decapsulation key is single-use.  Destroy and verify
+        // it immediately after M2 decapsulation, before constructing or
+        // releasing M3.  This is stronger than retaining it until M4: the key
+        // is absent for the remainder of the handshake.
+        let shared_secret = self
+            .decapsulator
+            .decapsulate_and_erase(&response.kem_ciphertext)?;
+        self.decapsulator.verify_erased()?;
         let keys = derive_session_keys(
             shared_secret.as_bytes(),
             &transcript,
@@ -159,9 +166,17 @@ impl SensorJoin {
                 sensor_id: self.request.certificate.device_id,
                 cluster_id: response.parameters.cluster.cluster_id,
                 keys,
+                ephemeral_kem_key_erased: true,
             },
             confirmation_wire,
         ))
+    }
+
+    /// Cancels an in-progress join and verifies that its ephemeral ML-KEM
+    /// private key has been destroyed.
+    pub fn abort(mut self) -> Result<()> {
+        self.decapsulator.erase()?;
+        self.decapsulator.verify_erased()
     }
 }
 
@@ -295,9 +310,14 @@ pub struct SensorPendingJoin {
     sensor_id: NodeId,
     cluster_id: u8,
     keys: SessionKeys,
+    ephemeral_kem_key_erased: bool,
 }
 
 impl SensorPendingJoin {
+    pub fn ephemeral_kem_key_erased(&self) -> bool {
+        self.ephemeral_kem_key_erased
+    }
+
     pub fn handle_roster_ack(self, roster_ack: &[u8]) -> Result<SessionKeys> {
         let roster_nonce = nonce(
             self.cluster_id,
@@ -379,6 +399,7 @@ mod tests {
         let (sensor_pending, confirmation) = sensor_join
             .handle_response(&response, 1, &revoked, &pa_verifier, &f.sensor)
             .unwrap();
+        assert!(sensor_pending.ephemeral_kem_key_erased());
         let (gateway_established, roster_ack) =
             gateway_pending.handle_confirmation(&confirmation).unwrap();
         let sensor_keys = sensor_pending.handle_roster_ack(&roster_ack).unwrap();
@@ -500,11 +521,24 @@ mod tests {
 
     #[test]
     fn malformed_ml_kem_ciphertext_length_is_rejected() {
-        let decapsulator = MlKem512Decapsulator::generate();
+        let mut decapsulator = MlKem512Decapsulator::generate();
         assert!(matches!(
-            decapsulator.decapsulate(&[0; 767]),
+            decapsulator.decapsulate_and_erase(&[0; 767]),
             Err(Error::InvalidFrame)
         ));
+        assert!(decapsulator.is_erased());
+        assert!(matches!(
+            decapsulator.decapsulate_and_erase(&[0; 768]),
+            Err(Error::InvalidState)
+        ));
+    }
+
+    #[test]
+    fn cancelled_join_erases_ephemeral_ml_kem_key() {
+        let f = fixture();
+        let (sensor_join, _request) =
+            SensorJoin::begin(f.sensor_certificate, 0x01, [9; 32]).unwrap();
+        sensor_join.abort().unwrap();
     }
 
     #[test]

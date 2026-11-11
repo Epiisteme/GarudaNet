@@ -408,6 +408,61 @@ pub trait ProtectedKeyStore {
     fn is_erased(&self, key: KeyHandle) -> Result<bool>;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkKeyHandles {
+    pub uplink: KeyHandle,
+    pub downlink: KeyHandle,
+}
+
+/// Secure-world ML-KEM boundary. The ephemeral decapsulation key and the
+/// resulting shared secret never cross into unprivileged protocol memory;
+/// only the public key and opaque directional link-key handles do.
+pub trait ProtectedKemStore: ProtectedKeyStore {
+    fn generate_ml_kem512_ephemeral(
+        &mut self,
+        public_key: &mut [u8; ML_KEM_512_PUBLIC_KEY_BYTES],
+    ) -> Result<KeyHandle>;
+
+    fn decapsulate_and_derive_link_keys(
+        &mut self,
+        ephemeral_key: KeyHandle,
+        ciphertext: &[u8; ML_KEM_512_CIPHERTEXT_BYTES],
+        transcript: &Digest,
+        sensor: u16,
+        gateway: u16,
+        cluster: u8,
+    ) -> Result<LinkKeyHandles>;
+}
+
+/// Performs the final permitted operation with an ephemeral ML-KEM private
+/// key, then erases and verifies the handle on every success or failure path.
+/// An embedded join must not emit M3 unless this function returns `Ok`.
+pub fn decapsulate_derive_and_erase<K: ProtectedKemStore>(
+    store: &mut K,
+    ephemeral_key: KeyHandle,
+    ciphertext: &[u8; ML_KEM_512_CIPHERTEXT_BYTES],
+    transcript: &Digest,
+    sensor: u16,
+    gateway: u16,
+    cluster: u8,
+) -> Result<LinkKeyHandles> {
+    let derived = store.decapsulate_and_derive_link_keys(
+        ephemeral_key,
+        ciphertext,
+        transcript,
+        sensor,
+        gateway,
+        cluster,
+    );
+
+    // Erasure deliberately happens before propagating a decapsulation error.
+    store.erase(ephemeral_key)?;
+    if !store.is_erased(ephemeral_key)? {
+        return Err(Error::KeyErasure);
+    }
+    derived
+}
+
 pub trait MonotonicStorage {
     fn epoch(&self) -> Result<u32>;
     fn advance_epoch(&mut self, epoch: u32) -> Result<()>;
@@ -509,6 +564,74 @@ mod tests {
         }
     }
 
+    struct MockProtectedKemStore {
+        erased: bool,
+        derive_fails: bool,
+        erasure_effective: bool,
+    }
+
+    impl ProtectedKeyStore for MockProtectedKemStore {
+        fn seal(
+            &mut self,
+            _key: KeyHandle,
+            _nonce: &[u8; 16],
+            _aad: &[u8],
+            _plaintext: &[u8],
+            _output: &mut [u8],
+        ) -> Result<usize> {
+            Err(Error::InvalidConfiguration)
+        }
+
+        fn open(
+            &mut self,
+            _key: KeyHandle,
+            _nonce: &[u8; 16],
+            _aad: &[u8],
+            _ciphertext: &[u8],
+            _output: &mut [u8],
+        ) -> Result<usize> {
+            Err(Error::InvalidConfiguration)
+        }
+
+        fn erase(&mut self, _key: KeyHandle) -> Result<()> {
+            self.erased = self.erasure_effective;
+            Ok(())
+        }
+
+        fn is_erased(&self, _key: KeyHandle) -> Result<bool> {
+            Ok(self.erased)
+        }
+    }
+
+    impl ProtectedKemStore for MockProtectedKemStore {
+        fn generate_ml_kem512_ephemeral(
+            &mut self,
+            public_key: &mut [u8; ML_KEM_512_PUBLIC_KEY_BYTES],
+        ) -> Result<KeyHandle> {
+            public_key.fill(7);
+            Ok(41)
+        }
+
+        fn decapsulate_and_derive_link_keys(
+            &mut self,
+            _ephemeral_key: KeyHandle,
+            _ciphertext: &[u8; ML_KEM_512_CIPHERTEXT_BYTES],
+            _transcript: &Digest,
+            _sensor: u16,
+            _gateway: u16,
+            _cluster: u8,
+        ) -> Result<LinkKeyHandles> {
+            if self.derive_fails {
+                Err(Error::Authentication)
+            } else {
+                Ok(LinkKeyHandles {
+                    uplink: 42,
+                    downlink: 43,
+                })
+            }
+        }
+    }
+
     #[test]
     fn limits_and_buffers_are_fixed_capacity() {
         let _ = ProtocolLimits::<64, 8, 32>::new();
@@ -589,6 +712,71 @@ mod tests {
         assert_eq!(
             redundant_security_check(|| true, || false),
             Err(Error::Authentication)
+        );
+    }
+
+    #[test]
+    fn protected_kem_erases_before_returning_link_handles() {
+        let mut store = MockProtectedKemStore {
+            erased: false,
+            derive_fails: false,
+            erasure_effective: true,
+        };
+        let handles = decapsulate_derive_and_erase(
+            &mut store,
+            41,
+            &[0; ML_KEM_512_CIPHERTEXT_BYTES],
+            &[1; 32],
+            1,
+            100,
+            1,
+        )
+        .unwrap();
+        assert_eq!(handles.uplink, 42);
+        assert_eq!(handles.downlink, 43);
+        assert!(store.erased);
+    }
+
+    #[test]
+    fn protected_kem_erases_after_decapsulation_failure() {
+        let mut store = MockProtectedKemStore {
+            erased: false,
+            derive_fails: true,
+            erasure_effective: true,
+        };
+        assert_eq!(
+            decapsulate_derive_and_erase(
+                &mut store,
+                41,
+                &[0; ML_KEM_512_CIPHERTEXT_BYTES],
+                &[1; 32],
+                1,
+                100,
+                1,
+            ),
+            Err(Error::Authentication)
+        );
+        assert!(store.erased);
+    }
+
+    #[test]
+    fn protected_kem_fails_closed_when_erasure_is_not_attested() {
+        let mut store = MockProtectedKemStore {
+            erased: false,
+            derive_fails: false,
+            erasure_effective: false,
+        };
+        assert_eq!(
+            decapsulate_derive_and_erase(
+                &mut store,
+                41,
+                &[0; ML_KEM_512_CIPHERTEXT_BYTES],
+                &[1; 32],
+                1,
+                100,
+                1,
+            ),
+            Err(Error::KeyErasure)
         );
     }
 }

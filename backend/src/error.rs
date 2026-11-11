@@ -30,6 +30,8 @@ pub enum Error {
     Integrity,
     #[error("persistence error")]
     Persistence,
+    #[error("cryptographic key erasure could not be verified")]
+    KeyErasure,
 }
 
 pub type Result<T> = core::result::Result<T, Error>;

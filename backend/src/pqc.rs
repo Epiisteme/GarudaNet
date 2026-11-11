@@ -51,28 +51,77 @@ impl MlKem512SharedSecret {
     }
 }
 
+/// Host-reference lifecycle wrapper for one ephemeral ML-KEM-512
+/// decapsulation key.
+///
+/// The private key is never serialised or returned by this API.  The enabled
+/// `ml-kem/zeroize` feature gives the underlying key a `ZeroizeOnDrop`
+/// implementation.  Production embedded builds must replace this host-memory
+/// boundary with `garudanet_core::ProtectedKemStore` so the private key never
+/// leaves secure hardware or the TrustZone secure world.
 pub struct MlKem512Decapsulator {
-    key: ml_kem::ml_kem_512::DecapsulationKey,
+    key: Option<ml_kem::ml_kem_512::DecapsulationKey>,
 }
 
 impl MlKem512Decapsulator {
     pub fn generate() -> Self {
+        fn require_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        require_zeroize_on_drop::<ml_kem::ml_kem_512::DecapsulationKey>();
         let (key, _) = MlKem512::generate_keypair();
-        Self { key }
+        Self { key: Some(key) }
     }
 
-    pub fn public_key_bytes(&self) -> Vec<u8> {
-        self.key.encapsulation_key().to_bytes().as_slice().to_vec()
+    pub fn public_key_bytes(&self) -> Result<Vec<u8>> {
+        let key = self.key.as_ref().ok_or(Error::InvalidState)?;
+        Ok(key.encapsulation_key().to_bytes().as_slice().to_vec())
     }
 
-    pub fn decapsulate(&self, ciphertext: &[u8]) -> Result<MlKem512SharedSecret> {
-        let secret = self
-            .key
-            .decapsulate_slice(ciphertext)
-            .map_err(|_| Error::InvalidFrame)?;
+    /// Performs the only permitted private-key operation and destroys the
+    /// decapsulation key before returning either success or failure.
+    pub fn decapsulate_and_erase(&mut self, ciphertext: &[u8]) -> Result<MlKem512SharedSecret> {
+        let key = self.key.take().ok_or(Error::InvalidState)?;
+        let decapsulation = key.decapsulate_slice(ciphertext);
+
+        // `DecapsulationKey::drop` zeroizes its PKE secret, seed and implicit-
+        // rejection value before releasing their backing storage.
+        drop(key);
+        self.verify_erased()?;
+
+        let mut secret = decapsulation.map_err(|_| Error::InvalidFrame)?;
         let mut bytes = [0u8; 32];
         bytes.copy_from_slice(secret.as_slice());
+        secret.zeroize();
         Ok(MlKem512SharedSecret(bytes))
+    }
+
+    /// Destroys an unused key when a join is cancelled or fails before M2.
+    pub fn erase(&mut self) -> Result<()> {
+        if let Some(key) = self.key.take() {
+            drop(key);
+        }
+        self.verify_erased()
+    }
+
+    pub fn is_erased(&self) -> bool {
+        self.key.is_none()
+    }
+
+    pub fn verify_erased(&self) -> Result<()> {
+        if self.is_erased() {
+            Ok(())
+        } else {
+            Err(Error::KeyErasure)
+        }
+    }
+}
+
+impl Drop for MlKem512Decapsulator {
+    fn drop(&mut self) {
+        // Covers every early-return and interrupted host-reference join path.
+        // The underlying key's Drop implementation performs the zeroization.
+        if let Some(key) = self.key.take() {
+            drop(key);
+        }
     }
 }
 

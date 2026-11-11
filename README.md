@@ -21,6 +21,7 @@ aggregation, an Axum/Tokio gateway, and an interactive operations console.
 | --- | --- |
 | Ascon data plane (§4, §6) | Ascon-AEAD128 frames, header-bound associated data, structured nonces, direction-separated session keys, 64-frame replay windows for the current and previous epochs |
 | PQ identity and join (§5, §7) | PA-signed device-certificate policy, revocation/role/epoch checks, ML-KEM-512 adapter, ML-DSA-44 (sensor) / ML-DSA-65 (PA/gateway) identity adapter, full transcript binding, mutual confirmation, labelled key derivation |
+| Ephemeral KEM lifecycle | Single-use ML-KEM decapsulation key, zeroize-on-drop host adapter, verified erasure before M3, and an opaque-handle `ProtectedKemStore` embedded boundary |
 | Fragmentation (§6.3) | 64-byte fragments, out-of-order reassembly, duplicate/conflict checks, object-level Ascon-Hash256 validation |
 | MPC aggregation (§8) | Pairwise and self masking, 32-bit modular vectors, Shamir GF(2^8) sharing, signed survivor roster, fail-closed threshold, complete dropout-edge enforcement, range-check and clip utilities |
 | Accumulator (§9) | Domain-separated Merkle tree, chained epoch digest, membership witnesses, adjacency-based non-membership witnesses |
@@ -109,7 +110,7 @@ code-size evidence.
 | Hardware RoT evidence pack | `security/hardware-rot-evidence.md` |
 | Operational limits | `security/operational-limits.md` |
 | Formal/symbolic analysis plan | `security/formal-analysis.md` |
-| Executable Tamarin model | `security/model/garudanet.spthy` |
+| Executable Tamarin models (join, adversarial policy, rekey) | `security/model/` |
 | Malicious SecAgg security note | `security/secagg-security-note.md` |
 | Research hypotheses and matrix | `RESEARCH_PROTOCOL.md` |
 | Side-channel baseline | `security/side-channel-baseline.md` |
@@ -153,6 +154,13 @@ scripts/run-research-benchmark.sh
 scripts/run-formal-analysis.sh
 python3 scripts/tvla-analyze.py physical-traces.csv --output artifacts/tvla/report.json
 ```
+
+The Tamarin suite contains three theories and 33 verified lemmas. It expands
+the join into attacker-controlled serialized M1-M4 steps, exercises request
+and response downgrade rejection, exact-message replay, time-ordered sensor
+and gateway revocation, and a fresh-secret rekey after disclosure of both old
+traffic keys. The proof logs are symbolic protocol evidence, not formal
+refinement of the Rust implementation.
 
 The host report deliberately leaves Cortex-M4/M33 cycles, flash, stack,
 calibrated energy, RF delivery and physical TVLA fields unset. Populate those

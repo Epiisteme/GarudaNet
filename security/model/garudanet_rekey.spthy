@@ -1,0 +1,273 @@
+theory GarudaNet_Rekey
+begin
+
+builtins: hashing, asymmetric-encryption, symmetric-encryption, signing
+
+functions: kdf/3
+
+/*
+ * Bounded symbolic model of one post-compromise rekey from an established
+ * GarudaNet session. The old uplink/downlink keys may be fully disclosed.
+ * Recovery relies on a fresh ML-KEM secret plus uncompromised long-term
+ * transcript signatures; the old keys are deliberately not KDF inputs.
+ */
+
+restriction Equality:
+  "All x y #i. Eq(x,y)@i ==> x = y"
+
+restriction UniqueSetup:
+  "All #i #j. Setup()@i & Setup()@j ==> #i = #j"
+
+restriction UniqueRekeyEphemeralReveal:
+  "All rekey_nonce #i #j.
+     RekeyEphemeralReveal(rekey_nonce)@i
+   & RekeyEphemeralReveal(rekey_nonce)@j
+   ==> #i = #j"
+
+restriction NoRekeyRevealAfterErasure:
+  "All rekey_nonce #erased #revealed.
+     RekeyEphemeralErased(rekey_nonce)@erased
+   & RekeyEphemeralReveal(rekey_nonce)@revealed
+   ==> #revealed < #erased"
+
+rule Setup:
+  [ Fr(~sensor_sk), Fr(~gateway_sk), Fr(~base_nonce),
+    Fr(~old_transcript), Fr(~old_uplink), Fr(~old_downlink) ]
+  --[ Setup(),
+      OldSessionEstablished(~base_nonce, ~old_transcript,
+                            ~old_uplink, ~old_downlink) ]->
+  [ !SensorSigningKey(~sensor_sk),
+    !GatewaySigningKey(~gateway_sk),
+    !OldSensorSession(~base_nonce, ~old_transcript,
+                      ~old_uplink, ~old_downlink),
+    !OldGatewaySession(~base_nonce, ~old_transcript,
+                       ~old_uplink, ~old_downlink),
+    RekeyStartPermit(),
+    GatewayRekeyPermit(),
+    Out(pk(~sensor_sk)), Out(pk(~gateway_sk)) ]
+
+rule RevealOldSessionKeys:
+  [ !OldSensorSession(base_nonce, old_transcript,
+                      old_uplink, old_downlink) ]
+  --[ OldSessionKeysRevealed(base_nonce, old_transcript,
+                             old_uplink, old_downlink) ]->
+  [ Out(old_uplink), Out(old_downlink) ]
+
+rule SensorStartRekey:
+  let
+    request = h(<'EPICWSN-v1/rekey-request', base_nonce, old_transcript,
+                 ~rekey_nonce, pk(~rekey_kem_sk)>)
+    r1 = <'R1', base_nonce, old_transcript, ~rekey_nonce,
+          pk(~rekey_kem_sk), sign(request, sensor_sk)>
+  in
+  [ !OldSensorSession(base_nonce, old_transcript,
+                      old_uplink, old_downlink),
+    !SensorSigningKey(sensor_sk), RekeyStartPermit(),
+    Fr(~rekey_nonce), Fr(~rekey_kem_sk) ]
+  --[ SensorStartedRekey(base_nonce, ~rekey_nonce, old_transcript) ]->
+  [ StSensorWaitR2(base_nonce, ~rekey_nonce, sensor_sk, ~rekey_kem_sk,
+                   old_transcript, old_uplink, old_downlink, r1),
+    !RekeyEphemeralKey(~rekey_nonce, ~rekey_kem_sk),
+    Out(r1) ]
+
+rule GatewayReceiveR1SendR2:
+  let
+    request = h(<'EPICWSN-v1/rekey-request', base_nonce, old_transcript,
+                 rekey_nonce, rekey_ephemeral_pk>)
+    r1 = <'R1', base_nonce, old_transcript, rekey_nonce,
+          rekey_ephemeral_pk, sensor_rekey_sig>
+    rekey_ciphertext = aenc(~fresh_secret, rekey_ephemeral_pk)
+    rekey_transcript = h(<'EPICWSN-v1/rekey-transcript', old_transcript,
+                           r1, rekey_ciphertext>)
+    new_uplink = kdf(~fresh_secret, rekey_transcript, 'rekey-up')
+    new_downlink = kdf(~fresh_secret, rekey_transcript, 'rekey-down')
+    r2 = <'R2', rekey_ciphertext,
+          sign(rekey_transcript, gateway_sk),
+          senc(<'EPICWSN-v1/rekey-finished', rekey_transcript>,
+               new_downlink)>
+  in
+  [ !OldGatewaySession(base_nonce, old_transcript,
+                       old_uplink, old_downlink),
+    !SensorSigningKey(sensor_sk), !GatewaySigningKey(gateway_sk),
+    GatewayRekeyPermit(), In(r1), Fr(~fresh_secret) ]
+  --[ Eq(verify(sensor_rekey_sig, request, pk(sensor_sk)), true),
+      GatewaySentR2(base_nonce, rekey_nonce, old_transcript,
+                    rekey_transcript, old_uplink, old_downlink,
+                    new_uplink, new_downlink) ]->
+  [ StGatewayWaitR3(base_nonce, rekey_nonce, pk(sensor_sk),
+                    old_transcript, rekey_transcript,
+                    old_uplink, old_downlink, new_uplink, new_downlink),
+    Out(r2) ]
+
+rule SensorReceiveR2SendR3:
+  let
+    rekey_ciphertext = aenc(fresh_secret, pk(rekey_kem_sk))
+    rekey_transcript = h(<'EPICWSN-v1/rekey-transcript', old_transcript,
+                           r1, rekey_ciphertext>)
+    new_uplink = kdf(fresh_secret, rekey_transcript, 'rekey-up')
+    new_downlink = kdf(fresh_secret, rekey_transcript, 'rekey-down')
+    confirmation = h(<'EPICWSN-v1/rekey-confirmation', rekey_transcript>)
+    r2 = <'R2', rekey_ciphertext, gateway_rekey_sig,
+          encrypted_gateway_finished>
+    r3 = <'R3', sign(confirmation, sensor_sk),
+          senc(<'EPICWSN-v1/rekey-finished', rekey_transcript>, new_uplink)>
+  in
+  [ !GatewaySigningKey(gateway_sk),
+    StSensorWaitR2(base_nonce, rekey_nonce, sensor_sk, rekey_kem_sk,
+                   old_transcript, old_uplink, old_downlink, r1),
+    !RekeyEphemeralKey(rekey_nonce, rekey_kem_sk), In(r2) ]
+  --[ Eq(verify(gateway_rekey_sig, rekey_transcript,
+                pk(gateway_sk)), true),
+      Eq(sdec(encrypted_gateway_finished, new_downlink),
+         <'EPICWSN-v1/rekey-finished', rekey_transcript>),
+      RekeyEphemeralErased(rekey_nonce),
+      SensorRekeyCommit(base_nonce, rekey_nonce, old_transcript,
+                        rekey_transcript, old_uplink, old_downlink,
+                        new_uplink, new_downlink) ]->
+  [ !NewSensorSession(rekey_nonce, rekey_transcript,
+                      new_uplink, new_downlink),
+    Out(r3) ]
+
+rule GatewayReceiveR3Commit:
+  let
+    confirmation = h(<'EPICWSN-v1/rekey-confirmation', rekey_transcript>)
+    r3 = <'R3', sensor_rekey_sig, encrypted_sensor_finished>
+  in
+  [ StGatewayWaitR3(base_nonce, rekey_nonce, sensor_pk,
+                    old_transcript, rekey_transcript,
+                    old_uplink, old_downlink, new_uplink, new_downlink),
+    In(r3) ]
+  --[ Eq(verify(sensor_rekey_sig, confirmation, sensor_pk), true),
+      Eq(sdec(encrypted_sensor_finished, new_uplink),
+         <'EPICWSN-v1/rekey-finished', rekey_transcript>),
+      GatewayRekeyCommit(base_nonce, rekey_nonce, old_transcript,
+                         rekey_transcript, old_uplink, old_downlink,
+                         new_uplink, new_downlink) ]->
+  [ !NewGatewaySession(rekey_nonce, rekey_transcript,
+                       new_uplink, new_downlink) ]
+
+rule RevealSensorSigningKey:
+  [ !SensorSigningKey(sensor_sk) ]
+  --[ LongTermKeyReveal('sensor-01') ]->
+  [ Out(sensor_sk) ]
+
+rule RevealGatewaySigningKey:
+  [ !GatewaySigningKey(gateway_sk) ]
+  --[ LongTermKeyReveal('gateway-01') ]->
+  [ Out(gateway_sk) ]
+
+rule RevealRekeyEphemeralKey:
+  [ !RekeyEphemeralKey(rekey_nonce, rekey_kem_sk) ]
+  --[ RekeyEphemeralReveal(rekey_nonce) ]->
+  [ Out(rekey_kem_sk) ]
+
+lemma post_compromise_rekey_is_executable:
+  exists-trace
+  "Ex base_nonce rekey_nonce old_transcript rekey_transcript
+      old_uplink old_downlink new_uplink new_downlink #c #s #g.
+     OldSessionKeysRevealed(base_nonce, old_transcript,
+                            old_uplink, old_downlink)@c
+   & SensorRekeyCommit(base_nonce, rekey_nonce, old_transcript,
+                       rekey_transcript, old_uplink, old_downlink,
+                       new_uplink, new_downlink)@s
+   & GatewayRekeyCommit(base_nonce, rekey_nonce, old_transcript,
+                        rekey_transcript, old_uplink, old_downlink,
+                        new_uplink, new_downlink)@g
+   & #c < #s & #s < #g"
+
+lemma sensor_authenticates_rekeyed_gateway:
+  "All base_nonce rekey_nonce old_transcript rekey_transcript
+       old_uplink old_downlink new_uplink new_downlink #i.
+     SensorRekeyCommit(base_nonce, rekey_nonce, old_transcript,
+                       rekey_transcript, old_uplink, old_downlink,
+                       new_uplink, new_downlink)@i
+   ==> (Ex #j.
+          GatewaySentR2(base_nonce, rekey_nonce, old_transcript,
+                        rekey_transcript, old_uplink, old_downlink,
+                        new_uplink, new_downlink)@j
+        & #j < #i)
+     | (Ex #r. LongTermKeyReveal('gateway-01')@r & #r < #i)"
+
+lemma gateway_authenticates_rekeyed_sensor:
+  "All base_nonce rekey_nonce old_transcript rekey_transcript
+       old_uplink old_downlink new_uplink new_downlink #i.
+     GatewayRekeyCommit(base_nonce, rekey_nonce, old_transcript,
+                        rekey_transcript, old_uplink, old_downlink,
+                        new_uplink, new_downlink)@i
+   ==> (Ex #j.
+          SensorRekeyCommit(base_nonce, rekey_nonce, old_transcript,
+                            rekey_transcript, old_uplink, old_downlink,
+                            new_uplink, new_downlink)@j
+        & #j < #i)
+     | (Ex #r. LongTermKeyReveal('sensor-01')@r & #r < #i)"
+
+lemma gateway_rekey_commit_is_injective:
+  "All base_nonce rekey_nonce old_transcript rekey_transcript
+       old_uplink old_downlink new_uplink new_downlink #i #j.
+     GatewayRekeyCommit(base_nonce, rekey_nonce, old_transcript,
+                        rekey_transcript, old_uplink, old_downlink,
+                        new_uplink, new_downlink)@i
+   & GatewayRekeyCommit(base_nonce, rekey_nonce, old_transcript,
+                        rekey_transcript, old_uplink, old_downlink,
+                        new_uplink, new_downlink)@j
+   ==> #i = #j"
+
+lemma rekey_ephemeral_key_erased_before_commit:
+  "All base_nonce rekey_nonce old_transcript rekey_transcript
+       old_uplink old_downlink new_uplink new_downlink #i.
+     SensorRekeyCommit(base_nonce, rekey_nonce, old_transcript,
+                       rekey_transcript, old_uplink, old_downlink,
+                       new_uplink, new_downlink)@i
+   ==> RekeyEphemeralErased(rekey_nonce)@i"
+
+lemma no_rekey_ephemeral_reveal_after_sensor_commit:
+  "All base_nonce rekey_nonce old_transcript rekey_transcript
+       old_uplink old_downlink new_uplink new_downlink #commit #reveal.
+     SensorRekeyCommit(base_nonce, rekey_nonce, old_transcript,
+                       rekey_transcript, old_uplink, old_downlink,
+                       new_uplink, new_downlink)@commit
+   & RekeyEphemeralReveal(rekey_nonce)@reveal
+   ==> #reveal < #commit"
+
+lemma rekey_changes_directional_keys:
+  "All base_nonce rekey_nonce old_transcript rekey_transcript
+       old_uplink old_downlink new_uplink new_downlink #i.
+     GatewayRekeyCommit(base_nonce, rekey_nonce, old_transcript,
+                        rekey_transcript, old_uplink, old_downlink,
+                        new_uplink, new_downlink)@i
+   ==> not (old_uplink = new_uplink)
+     & not (old_downlink = new_downlink)"
+
+/* OldSessionKeysRevealed is a premise, not an exception. The theorem states
+ * recovery after compromise of the old traffic keys. */
+lemma sensor_post_compromise_rekey_keys_are_secret:
+  "All base_nonce rekey_nonce old_transcript rekey_transcript
+       old_uplink old_downlink new_uplink new_downlink #c #i.
+     OldSessionKeysRevealed(base_nonce, old_transcript,
+                            old_uplink, old_downlink)@c
+   & SensorRekeyCommit(base_nonce, rekey_nonce, old_transcript,
+                       rekey_transcript, old_uplink, old_downlink,
+                       new_uplink, new_downlink)@i
+   & #c < #i
+   ==> ((not (Ex #j. K(new_uplink)@j))
+      & (not (Ex #k. K(new_downlink)@k)))
+     | (Ex #r. LongTermKeyReveal('gateway-01')@r & #r < #i)
+     | (Ex #r. LongTermKeyReveal('sensor-01')@r & #r < #i)
+     | (Ex #r. RekeyEphemeralReveal(rekey_nonce)@r)"
+
+lemma gateway_post_compromise_rekey_keys_are_secret:
+  "All base_nonce rekey_nonce old_transcript rekey_transcript
+       old_uplink old_downlink new_uplink new_downlink #c #i.
+     OldSessionKeysRevealed(base_nonce, old_transcript,
+                            old_uplink, old_downlink)@c
+   & GatewayRekeyCommit(base_nonce, rekey_nonce, old_transcript,
+                        rekey_transcript, old_uplink, old_downlink,
+                        new_uplink, new_downlink)@i
+   & #c < #i
+   ==> ((not (Ex #j. K(new_uplink)@j))
+      & (not (Ex #k. K(new_downlink)@k)))
+     | (Ex #r. LongTermKeyReveal('gateway-01')@r & #r < #i)
+     | (Ex #r. LongTermKeyReveal('sensor-01')@r & #r < #i)
+     | (Ex #r. RekeyEphemeralReveal(rekey_nonce)@r)"
+
+end
