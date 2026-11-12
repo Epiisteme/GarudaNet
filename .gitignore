@@ -79,6 +79,7 @@ frontend/dist/
 *.tsbuildinfo
 .vite/
 artifacts/
+.tools/
 
 # Jupyter Notebook
 .ipynb_checkpoints

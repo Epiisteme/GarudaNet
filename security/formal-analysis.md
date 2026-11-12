@@ -1,9 +1,24 @@
 # Formal / Symbolic Analysis Status
 
-Three executable symbolic models now live under `security/model/`. Reproduce
-all of them with `scripts/run-formal-analysis.sh`. Machine-checked results are
-not claimed until the pinned Tamarin outputs are archived under
-`artifacts/formal/` and externally reviewed.
+Three executable symbolic protocol models live under `security/model/`, and a
+separate executable TLA+ system model lives under `security/tla/`. Reproduce
+them with `scripts/run-formal-analysis.sh` and `scripts/run-tla-analysis.sh`.
+Machine-checked results are not claimed until the pinned outputs are archived
+under `artifacts/` and externally reviewed.
+
+## State-machine model — TLA+ / TLC / Apalache
+
+`security/tla/GarudaNetLifecycle.tla` covers the distributed state obligations
+that are outside Tamarin's cryptographic protocol layer: roster and epoch
+transitions, replay precheck/authenticate/commit ordering, A/B slots, journal
+recovery, hardware counters, make-before-break key generations, key erasure,
+firmware/configuration floors, signed update staging, and crash/restart.
+
+TLC exhaustively checks focused three-node lifecycle and replay profiles and a
+five-node lifecycle safety profile. The combined transition relation is also
+configured for bounded symbolic checking with Apalache. See
+`security/tla/README.md` for the exact invariants, fairness assumptions,
+finite bounds, commands, and abstraction boundary.
 
 ## Protocol Model — Tamarin
 
@@ -77,5 +92,5 @@ version and separately hashes every input model. A proof is not accepted when
 Tamarin reports `falsified` or `analysis incomplete`.
 
 Full Rust refinement, arithmetic masking, revocation-distribution latency,
-multi-authority revocation, repeated/concurrent ratchets, crash persistence and
-secure-hardware semantics remain outside this symbolic abstraction.
+multi-authority revocation, arbitrary-size/repeated ratchets, flash-controller
+semantics, and secure-hardware correctness remain outside these abstractions.

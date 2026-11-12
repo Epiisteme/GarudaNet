@@ -111,6 +111,7 @@ code-size evidence.
 | Operational limits | `security/operational-limits.md` |
 | Formal/symbolic analysis plan | `security/formal-analysis.md` |
 | Executable Tamarin models (join, adversarial policy, rekey) | `security/model/` |
+| Executable TLA+ lifecycle/recovery model | `security/tla/` |
 | Malicious SecAgg security note | `security/secagg-security-note.md` |
 | Research hypotheses and matrix | `RESEARCH_PROTOCOL.md` |
 | Side-channel baseline | `security/side-channel-baseline.md` |
@@ -152,6 +153,9 @@ The standalone benchmark is the durable evidence path:
 ```sh
 scripts/run-research-benchmark.sh
 scripts/run-formal-analysis.sh
+scripts/fetch-tla-tools.sh
+scripts/fetch-apalache.sh
+scripts/run-tla-analysis.sh
 python3 scripts/tvla-analyze.py physical-traces.csv --output artifacts/tvla/report.json
 ```
 
@@ -161,6 +165,13 @@ and response downgrade rejection, exact-message replay, time-ordered sensor
 and gateway revocation, and a fresh-secret rekey after disclosure of both old
 traffic keys. The proof logs are symbolic protocol evidence, not formal
 refinement of the Rust implementation.
+
+The TLA+ suite complements Tamarin with exhaustive finite-state TLC profiles
+for three- and five-node epoch/roster transitions, A/B power-loss recovery,
+monotonic rollback floors, make-before-break rekey, replay-window ordering,
+and secure updates. A separate Apalache profile enables the combined model for
+bounded symbolic safety checking. These results remain bounded model evidence,
+not a refinement proof of the Rust, flash, secure-element, or boot-ROM code.
 
 The host report deliberately leaves Cortex-M4/M33 cycles, flash, stack,
 calibrated energy, RF delivery and physical TVLA fields unset. Populate those
