@@ -125,6 +125,55 @@ impl Drop for MlKem512Decapsulator {
     }
 }
 
+/// ML-KEM-512 decapsulation key for one mask-key generation.
+///
+/// Unlike the single-use join key above, this key decapsulates one ciphertext
+/// from every lower-numbered peer while pairwise mask roots are established.
+/// ML-KEM is IND-CCA2 secure, so repeated decapsulation under one key is
+/// sound. The key is destroyed when establishment finishes or is abandoned.
+pub struct MlKem512GenerationKey {
+    key: Option<ml_kem::ml_kem_512::DecapsulationKey>,
+}
+
+impl MlKem512GenerationKey {
+    pub fn generate() -> Self {
+        let (key, _) = MlKem512::generate_keypair();
+        Self { key: Some(key) }
+    }
+
+    pub fn public_key_bytes(&self) -> Result<Vec<u8>> {
+        let key = self.key.as_ref().ok_or(Error::InvalidState)?;
+        Ok(key.encapsulation_key().to_bytes().as_slice().to_vec())
+    }
+
+    pub fn decapsulate(&self, ciphertext: &[u8]) -> Result<MlKem512SharedSecret> {
+        let key = self.key.as_ref().ok_or(Error::InvalidState)?;
+        let mut secret = key
+            .decapsulate_slice(ciphertext)
+            .map_err(|_| Error::InvalidFrame)?;
+        let mut bytes = [0u8; 32];
+        bytes.copy_from_slice(secret.as_slice());
+        secret.zeroize();
+        Ok(MlKem512SharedSecret(bytes))
+    }
+
+    /// Destroys the key. The underlying type zeroizes itself on drop.
+    pub fn erase(&mut self) -> Result<()> {
+        if let Some(key) = self.key.take() {
+            drop(key);
+        }
+        if self.is_erased() {
+            Ok(())
+        } else {
+            Err(Error::KeyErasure)
+        }
+    }
+
+    pub fn is_erased(&self) -> bool {
+        self.key.is_none()
+    }
+}
+
 pub fn ml_kem_512_encapsulate(public_key: &[u8]) -> Result<(Vec<u8>, MlKem512SharedSecret)> {
     let encoded: ml_kem::kem::Key<EncapsulationKey<MlKem512>> =
         public_key.try_into().map_err(|_| Error::InvalidFrame)?;

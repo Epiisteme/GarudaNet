@@ -1,6 +1,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod join;
+pub use join::*;
+
 pub const MAX_MEMBERS: usize = 64;
 pub const MAX_DIMENSIONS: usize = 8;
 pub const MAX_FRAGMENTS: usize = 32;
@@ -19,7 +22,6 @@ pub const AEAD_KEY_BYTES: usize = 16;
 pub const NONCE_BYTES: usize = 16;
 pub const DIGEST_BYTES: usize = 32;
 pub const FRAME_HEADER_BYTES: usize = 12;
-pub const MAX_CERTIFICATE_BYTES: usize = 2_048;
 
 pub type Digest = [u8; 32];
 pub type KeyHandle = u16;
@@ -33,6 +35,16 @@ pub enum Error {
     Storage,
     KeyErasure,
     Authentication,
+    /// A wire object does not follow its encoding.
+    Malformed,
+    /// The peer selected a suite other than the one requested.
+    Downgrade,
+    /// The operation is not allowed in the current state.
+    InvalidState,
+    /// A fragment is inconsistent with the object being reassembled.
+    Fragment,
+    /// The object is not complete yet.
+    Incomplete,
 }
 
 pub type Result<T> = core::result::Result<T, Error>;

@@ -15,11 +15,14 @@ use zeroize::Zeroize;
 
 use crate::{
     Digest, Epoch, NodeId, Reading, Seed,
-    aggregation::{MaskingNode, unmask},
-    crypto::{AeadKey, hash, open, seal, xof},
+    aggregation::{
+        OsEntropy, PairwiseRoots, RosterEcho, SecAggNode, ShareDeal, ShareDelivery, SurvivorRoster,
+        UnmaskRelease, collusion_bound, mask_reading, unmask,
+    },
+    crypto::{AeadKey, hash, open, os_random, seal, xof},
     demo::run_five_node_gateway_demo,
     error::{Error, Result},
-    protocol::{AttestationSigner, AttestationVerifier},
+    protocol::{Aggregator, AttestationSigner, AttestationVerifier},
 };
 
 pub const RESEARCH_PROFILE: &str = "GARUDA-PQ-CRASH-SECAGG-1";
@@ -770,6 +773,18 @@ pub struct ScaleMeasurement {
     pub worst_ns: u128,
     pub aggregate_correct: bool,
     pub estimated_pairwise_seed_bytes: usize,
+    /// Threshold used for the size model: `floor(2n/3) + 1`.
+    pub threshold: usize,
+    /// Colluding sensors tolerated in addition to the gateway.
+    pub collusion_bound: usize,
+    /// Per sensor, per epoch: share deal sent to the aggregator.
+    pub share_deal_bytes: usize,
+    /// Per sensor, per epoch: sealed shares relayed to the sensor.
+    pub share_delivery_bytes: usize,
+    /// Per survivor, per epoch: roster echoes to the other survivors.
+    pub roster_echo_bytes: usize,
+    /// Per survivor, per epoch: shares released for unmasking.
+    pub unmask_release_bytes: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -838,23 +853,225 @@ fn percentile(sorted: &[u128], numerator: usize, denominator: usize) -> u128 {
     sorted[(sorted.len() - 1) * numerator / denominator]
 }
 
-fn scale_measurement(members: usize) -> Result<ScaleMeasurement> {
-    let node_ids: Vec<NodeId> = (1..=members as NodeId).collect();
-    let seeds: Vec<Seed> = node_ids.iter().map(|id| [*id as u8; 32]).collect();
-    let mut nodes: Vec<MaskingNode> = node_ids
-        .iter()
-        .enumerate()
-        .map(|(index, id)| MaskingNode {
-            id: *id,
-            self_seed: seeds[index],
-            pairwise: BTreeMap::new(),
+/// Fresh random pairwise roots for an in-process cluster. The benchmark
+/// measures aggregation arithmetic and protocol logic; the ML-KEM
+/// establishment of these roots is exercised and measured in `mask_keys`
+/// and in the gateway demonstration.
+fn random_cluster(members: usize, threshold: usize) -> Result<Vec<SecAggNode>> {
+    let mut edge_roots: BTreeMap<(NodeId, NodeId), Seed> = BTreeMap::new();
+    for left in 1..=members as NodeId {
+        for right in (left + 1)..=members as NodeId {
+            let mut root = [0u8; 32];
+            os_random(&mut root)?;
+            edge_roots.insert((left, right), root);
+        }
+    }
+    let nodes = (1..=members as NodeId)
+        .map(|id| {
+            let roots = (1..=members as NodeId)
+                .filter(|peer| *peer != id)
+                .map(|peer| (peer, edge_roots[&(id.min(peer), id.max(peer))]))
+                .collect();
+            SecAggNode::new(PairwiseRoots::new(1, 1, id, roots)?, threshold)
         })
         .collect();
+    edge_roots.values_mut().for_each(Seed::zeroize);
+    nodes
+}
+
+struct BenchmarkEpoch {
+    aggregator: Aggregator,
+    roster: SurvivorRoster,
+    releases: Vec<UnmaskRelease>,
+    expected: Reading,
+}
+
+/// Runs one epoch up to, but not including, share acceptance. `lost` inputs
+/// never reach the aggregator.
+fn benchmark_epoch(
+    nodes: &mut [SecAggNode],
+    aggregator: &mut Aggregator,
+    epoch: Epoch,
+    lost: &BTreeSet<NodeId>,
+    signer: &BenchmarkSigner,
+) -> Result<(SurvivorRoster, Vec<UnmaskRelease>, Reading)> {
+    let mut rng = OsEntropy;
+    aggregator.advertise(epoch)?;
+    for node in nodes.iter_mut() {
+        let deal = node.deal(epoch, &mut rng)?;
+        aggregator.accept_deal(ShareDeal::decode(&deal.encode()?)?)?;
+    }
+    let participants = aggregator.close_dealing()?;
+    let mut expected = vec![0u32; 1];
+    for node in nodes.iter_mut() {
+        for delivery in aggregator.deliveries_for(node.id())? {
+            node.receive_share(&ShareDelivery::decode(&delivery.encode()?)?)?;
+        }
+        let reading = [u32::from(node.id()) * 3 + epoch];
+        let submission = node.mask(&participants, &reading)?;
+        if !lost.contains(&node.id()) {
+            aggregator.submit(submission)?;
+            expected[0] += reading[0];
+        }
+    }
+    let roster = aggregator.freeze_roster(signer)?.roster.clone();
+    let mut echoes: Vec<RosterEcho> = Vec::new();
+    for node in nodes.iter_mut() {
+        if roster.survivors.contains(&node.id()) {
+            echoes.extend(node.echo(&roster)?);
+        }
+    }
+    let mut releases = Vec::new();
+    for node in nodes.iter_mut() {
+        if roster.survivors.contains(&node.id()) {
+            releases.push(node.release(&roster, &echoes)?);
+        }
+    }
+    Ok((roster, releases, expected))
+}
+
+fn prepared_epoch(members: usize, threshold: usize, lost: &[NodeId]) -> Result<BenchmarkEpoch> {
+    let signer = BenchmarkSigner { key: [0x42; 32] };
+    let mut nodes = random_cluster(members, threshold)?;
+    let mut aggregator = Aggregator::new(1, 1, 1..=members as NodeId, threshold, 1, [0; 32])?;
+    let lost = lost.iter().copied().collect();
+    let (roster, releases, expected) =
+        benchmark_epoch(&mut nodes, &mut aggregator, 1, &lost, &signer)?;
+    Ok(BenchmarkEpoch {
+        aggregator,
+        roster,
+        releases,
+        expected,
+    })
+}
+
+/// A release with one flipped share bit is rejected and attributed, and the
+/// epoch still completes exactly from the remaining honest holders.
+fn forged_share_case() -> Result<bool> {
+    let signer = BenchmarkSigner { key: [0x42; 32] };
+    let mut epoch = prepared_epoch(5, 3, &[5])?;
+    let mut rejected = false;
+    for (index, mut release) in epoch.releases.into_iter().enumerate() {
+        if index == 1 {
+            if let Some(share) = release.recovery_shares.get_mut(&5) {
+                share.value[0] ^= 1;
+            }
+            rejected = epoch.aggregator.accept_release(release) == Err(Error::InvalidShare);
+        } else {
+            epoch.aggregator.accept_release(release)?;
+        }
+    }
+    let attributed = epoch
+        .aggregator
+        .share_faults()
+        .iter()
+        .any(|fault| fault.holder == 2 && fault.dealer == 5);
+    let (attestation, _) = epoch.aggregator.finalize(&signer)?;
+    Ok(rejected
+        && attributed
+        && attestation.aggregate == epoch.expected
+        && epoch.roster.dropouts().contains(&5))
+}
+
+/// A sensor refuses to echo a second roster for one epoch, and no split of
+/// the roster lets an equivocating aggregator gather a release quorum for
+/// two rosters or collect both secrets of one sensor.
+fn roster_equivocation_case() -> Result<bool> {
+    let signer = BenchmarkSigner { key: [0x42; 32] };
+    let mut safe = true;
+    for split in 0..=4usize {
+        let mut nodes = random_cluster(5, 3)?;
+        let mut rng = OsEntropy;
+        let mut aggregator = Aggregator::new(1, 1, 1..=5, 3, 1, [0; 32])?;
+        aggregator.advertise(1)?;
+        for node in nodes.iter_mut() {
+            aggregator.accept_deal(node.deal(1, &mut rng)?)?;
+        }
+        let participants = aggregator.close_dealing()?;
+        for node in nodes.iter_mut() {
+            for delivery in aggregator.deliveries_for(node.id())? {
+                node.receive_share(&delivery)?;
+            }
+            aggregator.submit(node.mask(&participants, &[7])?)?;
+        }
+        let roster_a = aggregator.freeze_roster(&signer)?.roster.clone();
+        let mut roster_b = roster_a.clone();
+        roster_b.survivors.remove(&5);
+        let mut echoes_a = Vec::new();
+        let mut echoes_b = Vec::new();
+        for (index, node) in nodes.iter_mut().enumerate() {
+            if index < split {
+                echoes_b.extend(node.echo(&roster_b)?);
+                safe &= node.echo(&roster_a) == Err(Error::Equivocation);
+            } else {
+                echoes_a.extend(node.echo(&roster_a)?);
+            }
+        }
+        let mut released = [0usize; 2];
+        let mut self_mask = 0;
+        let mut recovery = 0;
+        for (index, node) in nodes.iter_mut().enumerate() {
+            let outcome = if index < split {
+                node.release(&roster_b, &echoes_b)
+            } else {
+                node.release(&roster_a, &echoes_a)
+            };
+            if let Ok(release) = outcome {
+                released[usize::from(index < split)] += 1;
+                self_mask += usize::from(release.self_mask_shares.contains_key(&5));
+                recovery += usize::from(release.recovery_shares.contains_key(&5));
+            }
+        }
+        safe &= released[0] == 0 || released[1] == 0;
+        safe &= self_mask < 3 || recovery < 3;
+    }
+    Ok(safe)
+}
+
+/// A sensor that drops in one epoch and returns in the next is masked by
+/// pairwise seeds the aggregator did not recover.
+fn epoch_scoped_recovery_case() -> Result<bool> {
+    let signer = BenchmarkSigner { key: [0x42; 32] };
+    let mut nodes = random_cluster(4, 3)?;
+    let mut aggregator = Aggregator::new(1, 1, 1..=4, 3, 1, [0; 32])?;
+    let mut hints = Vec::new();
+    let mut aggregates = Vec::new();
+    for (epoch, lost) in [(1, vec![4]), (2, vec![])] {
+        let lost = lost.into_iter().collect();
+        let (_, releases, expected) =
+            benchmark_epoch(&mut nodes, &mut aggregator, epoch, &lost, &signer)?;
+        let recovery_shares: usize = releases
+            .iter()
+            .map(|release| release.recovery_shares.len())
+            .sum();
+        for release in releases {
+            aggregator.accept_release(release)?;
+        }
+        let (attestation, _) = aggregator.finalize(&signer)?;
+        aggregates.push(attestation.aggregate == expected);
+        hints.push(recovery_shares);
+    }
+    // Epoch 1 released recovery shares for the dropout; epoch 2 released
+    // none, so nothing about the returned sensor's pairwise seeds was shown.
+    Ok(aggregates == [true, true] && hints[0] == 3 && hints[1] == 0)
+}
+
+fn scale_measurement(members: usize) -> Result<ScaleMeasurement> {
+    let node_ids: Vec<NodeId> = (1..=members as NodeId).collect();
+    let participants: BTreeSet<NodeId> = node_ids.iter().copied().collect();
+    let random_seed = || -> Result<Seed> {
+        let mut seed = [0u8; 32];
+        os_random(&mut seed)?;
+        Ok(seed)
+    };
+    let mut self_seeds: BTreeMap<NodeId, Seed> = BTreeMap::new();
+    let mut pair_seeds: Vec<BTreeMap<NodeId, Seed>> = vec![BTreeMap::new(); members];
     for left in 0..members {
+        self_seeds.insert(node_ids[left], random_seed()?);
         for right in (left + 1)..members {
-            let edge_seed = [((left * 31 + right * 17 + 1) & 0xff) as u8; 32];
-            nodes[left].pairwise.insert(node_ids[right], edge_seed);
-            nodes[right].pairwise.insert(node_ids[left], edge_seed);
+            let edge_seed = random_seed()?;
+            pair_seeds[left].insert(node_ids[right], edge_seed);
+            pair_seeds[right].insert(node_ids[left], edge_seed);
         }
     }
     let readings: Vec<Reading> = (0..members)
@@ -866,25 +1083,36 @@ fn scale_measurement(members: usize) -> Result<ScaleMeasurement> {
         (members * 3) as u32,
         (members * 4) as u32,
     ];
-    let self_seeds: BTreeMap<NodeId, Seed> = node_ids
-        .iter()
-        .copied()
-        .zip(seeds.iter().copied())
-        .collect();
     let mut samples = Vec::with_capacity(20);
     let mut aggregate_correct = true;
     for _ in 0..20 {
         let started = Instant::now();
-        let submissions: Vec<_> = nodes
+        let submissions: Vec<_> = node_ids
             .iter()
-            .zip(&readings)
-            .map(|(node, reading)| node.mask(7, reading))
+            .enumerate()
+            .map(|(index, id)| {
+                mask_reading(
+                    *id,
+                    7,
+                    &readings[index],
+                    &self_seeds[id],
+                    &pair_seeds[index],
+                )
+            })
             .collect();
-        let aggregate = unmask(7, &submissions, 4, &self_seeds, &BTreeMap::new())?;
+        let aggregate = unmask(
+            7,
+            &participants,
+            &submissions,
+            4,
+            &self_seeds,
+            &BTreeMap::new(),
+        )?;
         samples.push(started.elapsed().as_nanos());
         aggregate_correct &= aggregate == expected;
     }
     samples.sort_unstable();
+    let threshold = members * 2 / 3 + 1;
     Ok(ScaleMeasurement {
         members,
         pairwise_edges: members * (members - 1) / 2,
@@ -893,6 +1121,12 @@ fn scale_measurement(members: usize) -> Result<ScaleMeasurement> {
         worst_ns: *samples.last().unwrap(),
         aggregate_correct,
         estimated_pairwise_seed_bytes: members * (members - 1) / 2 * 32,
+        threshold,
+        collusion_bound: collusion_bound(members, threshold),
+        share_deal_bytes: ShareDeal::encoded_len(members),
+        share_delivery_bytes: (members - 1) * ShareDelivery::ENCODED_BYTES,
+        roster_echo_bytes: (members - 1) * RosterEcho::ENCODED_BYTES,
+        unmask_release_bytes: UnmaskRelease::encoded_len(members),
     })
 }
 
@@ -1039,6 +1273,21 @@ fn security_cases() -> Result<Vec<SecurityCase>> {
             robust,
             "coordinate trimming removed one extreme shard",
         ),
+        (
+            "forged_share",
+            forged_share_case()?,
+            "forged recovery share rejected, attributed, and survived",
+        ),
+        (
+            "roster_equivocation",
+            roster_equivocation_case()?,
+            "no roster split yields two release quorums or both secrets",
+        ),
+        (
+            "epoch_scoped_recovery",
+            epoch_scoped_recovery_case()?,
+            "returned dropout masked by seeds never released",
+        ),
     ]
     .into_iter()
     .map(|(id, passed, evidence)| SecurityCase {
@@ -1138,6 +1387,10 @@ pub fn run_research_benchmark() -> Result<ResearchBenchmarkReport> {
             "attested range proofs trust the secure sensor boundary and are not zero knowledge"
                 .into(),
             "Tamarin and UC deliverables require separate proof-tool execution and academic review"
+                .into(),
+            "the secure-aggregation privacy proof is a written hybrid argument, not machine checked"
+                .into(),
+            "a malicious sensor can still bias the sum; inputs are range-attested, not proven"
                 .into(),
         ],
     })

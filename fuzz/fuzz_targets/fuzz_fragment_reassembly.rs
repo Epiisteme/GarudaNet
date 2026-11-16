@@ -20,7 +20,8 @@ fuzz_target!(|data: &[u8]| {
             object_id,
             offset,
             total,
-            bytes: chunk[2..].to_vec(),
+            // A trailing chunk may be shorter than its two-byte offset.
+            bytes: chunk.get(2..).unwrap_or(&[]).to_vec(),
         };
         let _ = reassembler.push(fragment);
     }

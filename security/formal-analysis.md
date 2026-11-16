@@ -65,14 +65,27 @@ separate proof obligations.
     gateway commit is injective, directional keys change, and the rekey
     ephemeral key is erased before sensor commit.
 
-### Separate note — SecAgg dropout (game-based or UC-style)
-- Model the masking scheme as a secure aggregation protocol in the
-  universal composability (UC) framework, or provide a game-based
-  security proof.
-- Key result: the protocol realizes the ideal functionality
-  `F_SecAgg` (each party inputs a vector; adversary sees only the sum
-  and may drop up to `n - t` parties) under the assumption that Ascon
-  is a PRF and the XOR/arithmetic mask is a one-time pad.
+### Secure aggregation: game-based proof and TLA+ model
+The aggregation layer is outside the Tamarin models. Its privacy is treated
+in two parts.
+
+- `security/secagg-privacy.md` defines the game `SumPriv`, states the
+  theorem (an aggregator colluding with `c` sensors learns only the sum of
+  the honest survivors' readings when `2t > n + c`), and proves it by a
+  sequence of games under IND-CCA2 for ML-KEM-512, EUF-CMA for ML-DSA, and
+  PRF, AEAD and random-oracle assumptions for Ascon. The proof is written,
+  not machine checked.
+- `security/tla/GarudaNetSecAgg.tla` model checks the combinatorial lemmas
+  the proof depends on: all honest releases in an epoch refer to one roster,
+  the adversary never holds both secrets of one honest sensor, and no honest
+  input has every mask removed. The adversary is unconstrained in which
+  participant set and roster it shows each sensor. TLC checks these for
+  rosters of three to six sensors and refutes six mutants, each of which
+  removes one rule or violates the bound. One mutant, the protocol without
+  the echo quorum, is an attack that was found by TLC and not anticipated in
+  the design; it is now a regression test in `backend/src/aggregation.rs`.
+
+Reproduce with `scripts/run-secagg-model.sh`.
 
 ## Tool
 - Main join rules: `security/model/garudanet.spthy`
@@ -84,13 +97,14 @@ separate proof obligations.
 ## Evidence gate
 - Machine-checked Tamarin lemma for each property.
 - README in `security/model/` with instructions to reproduce.
-- UC-style security note in `security/secagg-security-note.md`.
+- Game-based definition and proof in `security/secagg-privacy.md`.
+- TLC results for `security/tla/GarudaNetSecAgg.tla` under `artifacts/tla/`.
 
 `scripts/run-formal-analysis.sh` verifies 33 expected lemmas, uses
 `--quit-on-warning`, archives each complete proof output, records the tool
 version and separately hashes every input model. A proof is not accepted when
 Tamarin reports `falsified` or `analysis incomplete`.
 
-Full Rust refinement, arithmetic masking, revocation-distribution latency,
+Full Rust refinement, a machine-checked aggregation proof, revocation-distribution latency,
 multi-authority revocation, arbitrary-size/repeated ratchets, flash-controller
 semantics, and secure-hardware correctness remain outside these abstractions.

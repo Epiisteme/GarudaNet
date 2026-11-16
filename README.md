@@ -13,7 +13,7 @@ aggregation, an Axum/Tokio gateway, and an interactive operations console.
 | `crates/garudanet-core/` | Allocation-free `no_std` embedded protocol boundary |
 | `security/` | Threat model, provenance, hardware-root-of-trust and review evidence |
 | `embedded/` | Zephyr/RIOT integration contracts and measurement guidance |
-| `fuzz/` | Structure-aware cargo-fuzz targets wired to `backend/` |
+| `fuzz/` | Structure-aware cargo-fuzz targets wired to `backend/` and the embedded core |
 
 ## Implemented design surface
 
@@ -23,20 +23,37 @@ aggregation, an Axum/Tokio gateway, and an interactive operations console.
 | PQ identity and join (§5, §7) | PA-signed device-certificate policy, revocation/role/epoch checks, ML-KEM-512 adapter, ML-DSA-44 (sensor) / ML-DSA-65 (PA/gateway) identity adapter, full transcript binding, mutual confirmation, labelled key derivation |
 | Ephemeral KEM lifecycle | Single-use ML-KEM decapsulation key, zeroize-on-drop host adapter, verified erasure before M3, and an opaque-handle `ProtectedKemStore` embedded boundary |
 | Fragmentation (§6.3) | 64-byte fragments, out-of-order reassembly, duplicate/conflict checks, object-level Ascon-Hash256 validation |
-| MPC aggregation (§8) | Pairwise and self masking, 32-bit modular vectors, Shamir GF(2^8) sharing, signed survivor roster, fail-closed threshold, complete dropout-edge enforcement, range-check and clip utilities |
+| Pairwise mask keys (§8) | Sensor-to-sensor ML-KEM-512 establishment of pairwise roots through the untrusted gateway: ML-DSA-signed generation keys, signed ciphertext digests, key confirmation, transcript-bound derivation, generation-key erasure |
+| Secure aggregation (§8) | Double masking over 32-bit modular vectors with epoch-scoped secrets: fresh self-mask and recovery seeds every epoch, Shamir GF(2^8) sharing under pairwise AEAD keys, hash commitments to every share and secret, verified reconstruction, pairwise roster echo, single release per epoch, fail-closed threshold and complete dropout-edge enforcement, range-check and clip utilities |
 | Accumulator (§9) | Domain-separated Merkle tree, chained epoch digest, membership witnesses, adjacency-based non-membership witnesses |
 | Aggregator/GW (§10) | Epoch state machine, signed attestation, gateway membership/threshold/dimension/replay policy, Tokio/Axum JSON control plane |
 | Persistence (§10.2) | Hardware-authenticated hash-chain journal, disruption-safe A/B slots, monotonic epoch/version floors, boot recovery proofs, and verified reset key erasure |
-| Embedded core | Independent allocation-free `no_std` crate with fixed-capacity frames, replay state, TRNG health tests, opaque protected-key handles, and Zephyr/RIOT adapter contracts |
+| Embedded core | Independent allocation-free `no_std` crate with fixed-capacity frames, replay state, TRNG health tests, opaque protected-key handles, Zephyr/RIOT adapter contracts, and a complete sensor-side M1-M4 join: a 9,374-byte reassembly buffer, in-place parsers and a state machine that interoperates with the host gateway |
 | Revocation & rejoin | Epoch-scoped revocation list distribution, max CRL size, offline-sensor policy, make-before-break rekey wired to management message profile (ManagementPayload) |
 | Threat model | Documented in `security/threat-model.md` — assets (A1–A12), adversaries (ADV-1–ADV-6), explicit non-goals (NG-1–NG-6), and claim→assumption mapping |
-| Fuzz testing | Structure-aware fuzz targets: frame open, join decode, fragment reassembly, journal recover, gateway verify; property test for "AEAD fail ⇒ no replay commit" |
+| Fuzz testing | Seven cargo-fuzz targets: frame open, join decode, fragment reassembly, journal recover, gateway verify, secure-aggregation and mask-key decoders with round-trip checks, and the embedded join parsers with a differential reassembly check against the host; property test for "AEAD fail ⇒ no replay commit" |
 | Doctoral research profile | Attested private bounds, full-vector manifests, robust private-shard aggregation, fresh-secret group ratchet, unified crash recovery, authenticated adaptive policy, canonical CBOR/CoAP protected objects, TVLA analysis and an executable 5/16/32/64-node benchmark |
 
 The default parameter profile is `n=32`, `t=22`, `d=4`, `R=2^32`, a
 300-second epoch, and a 1024-epoch rekey interval. Configuration validation
 enforces `16 <= n <= 64`, `2t > n`, `d <= 8`, quantisation overflow safety,
 and the design's epoch/rekey bounds.
+
+### What the aggregation layer guarantees
+
+An aggregator that controls the network and colludes with `c` sensors learns
+only the sum of the honest survivors' readings, in every epoch, whenever
+`2t > n + c`. The default profile tolerates 11 colluding sensors; `t = 17`
+tolerates one. The definition, the theorem and its proof are in
+`security/secagg-privacy.md`. The counting argument at its core is model
+checked in `security/tla/GarudaNetSecAgg.tla`, together with six mutants that
+each remove one rule and must fail.
+
+The layer detects forged shares and missing recovery edges. It does not stop
+a malicious sensor from biasing the sum through its own input, and the proof
+is written, not machine checked. At `n = 32` a sensor sends about 7.5 kB per
+epoch for dealing, echoing and releasing. `security/scalability-analysis.md`
+has the measured costs.
 
 ## Verification
 
@@ -47,12 +64,24 @@ cargo clippy --workspace --all-targets --all-features --offline -- -D warnings
 cargo run -p garudanet --release --offline --bin garudanet
 cargo test -p garudanet-core --all-features --offline
 cargo check -p garudanet-core --all-features --offline
+cargo check -p garudanet-core --target thumbv7em-none-eabihf   # needs the target installed
+cargo run -p garudanet --release --offline --example secagg_costs
 npm --prefix frontend run build
 scripts/run-research-benchmark.sh
+scripts/run-secagg-model.sh     # TLC; needs scripts/fetch-tla-tools.sh once
+scripts/run-fuzz.sh 300         # nightly toolchain and cargo-fuzz
 ```
 
-The demo executes a real ML-KEM-512 round trip and ML-DSA-44 signed aggregate,
-then verifies the accumulator chain at the gateway boundary. PA and gateway
+`backend/tests/core_join.rs` runs the embedded core's join state machine
+against the host gateway, with every object fragmented and reassembled in the
+core's fixed buffer.
+
+The demo joins three sensors, establishes their pairwise mask roots over
+ML-KEM-512, and runs three aggregation epochs: all present, one dropout, and
+the dropout returned. It then verifies the accumulator chain at the gateway
+boundary. Every aggregation secret in the demonstration (pairwise roots, epoch
+seeds, polynomial coefficients) and every join nonce comes from the
+operating-system entropy source. PA and gateway
 identities now use ML-DSA-65 (NIST SL-3) while sensors remain at ML-DSA-44
 (SL-2) to conserve energy and code size.
 
@@ -66,10 +95,12 @@ production-binding parameters are recorded in `security/crypto-provenance.toml`.
 
 The focused example models two sensor nodes and a gateway. For this small
 topology the gateway co-locates the aggregator and accumulator roles. Each node
-executes the certificate-authenticated ML-KEM-512 join, encrypts its masked
-reading in an Ascon-AEAD128 frame, and sends it to the gateway. The gateway
-rejects tampering and replay, reconstructs the threshold masks, verifies the
-ML-DSA-44 attestation and both Merkle witnesses, and releases only the aggregate.
+executes the certificate-authenticated ML-KEM-512 join, establishes a pairwise
+mask root with the other node, deals shares of its epoch secrets, encrypts its
+masked reading in an Ascon-AEAD128 frame, and sends it to the gateway. The
+gateway rejects tampering and replay, verifies every released share against
+its commitment, reconstructs the self-mask seeds, verifies the ML-DSA-65
+attestation and both Merkle witnesses, and releases only the aggregate.
 
 ```sh
 cargo run -p garudanet --release --offline --example two_node_gateway
@@ -112,12 +143,14 @@ code-size evidence.
 | Formal/symbolic analysis plan | `security/formal-analysis.md` |
 | Executable Tamarin models (join, adversarial policy, rekey) | `security/model/` |
 | Executable TLA+ lifecycle/recovery model | `security/tla/` |
-| Malicious SecAgg security note | `security/secagg-security-note.md` |
+| Secure-aggregation privacy definition and proof | `security/secagg-privacy.md` |
+| TLA+ model of the echo and release rules, with mutants | `security/tla/GarudaNetSecAgg.tla` |
+| Input-validation note (attested ranges, manifests) | `security/secagg-security-note.md` |
 | Research hypotheses and matrix | `RESEARCH_PROTOCOL.md` |
 | Side-channel baseline | `security/side-channel-baseline.md` |
 | External review checklist | `security/external-review-checklist.md` |
 | Scalability analysis | `security/scalability-analysis.md` |
-| Fuzz targets (5) | `fuzz/fuzz_targets/` |
+| Fuzz targets (7) | `fuzz/fuzz_targets/` |
 
 ## Full-stack development
 

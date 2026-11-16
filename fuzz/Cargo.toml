@@ -10,6 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 garudanet = { path = "../backend" }
+garudanet-core = { path = "../crates/garudanet-core" }
 
 # Prevent this from interfering with workspaces
 [workspace]
@@ -41,5 +42,17 @@ doc = false
 [[bin]]
 name = "fuzz_gateway_verify"
 path = "fuzz_targets/fuzz_gateway_verify.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_secagg_decode"
+path = "fuzz_targets/fuzz_secagg_decode.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_core_join"
+path = "fuzz_targets/fuzz_core_join.rs"
 test = false
 doc = false

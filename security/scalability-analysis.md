@@ -1,5 +1,35 @@
 # Scalability Analysis — Reducing Pairwise Blow-Up
 
+## Measured cost of the implemented protocol
+
+The implemented aggregation layer uses a complete pairwise graph, per-epoch
+Shamir sharing of two secrets, hash commitments, a pairwise roster echo and
+verified release. The numbers below are lengths of objects produced by the
+code, before link framing and fragmentation, from
+`cargo run -p garudanet --release --example secagg_costs`. They are host
+measurements of bytes, not radio measurements.
+
+Bytes per sensor. Setup is once per mask-key generation; the rest is per
+epoch. `t = floor(2n/3) + 1`; `c` is the collusion bound.
+
+| n | t | c | setup sent | setup received | deal | shares received | echo | release | sent per epoch |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 5 | 4 | 2 | 6,795 | 6,604 | 863 | 624 | 80 | 220 | 1,163 |
+| 8 | 6 | 3 | 8,193 | 11,795 | 1,403 | 1,092 | 140 | 325 | 1,868 |
+| 16 | 11 | 5 | 11,589 | 26,635 | 2,843 | 2,340 | 300 | 605 | 3,748 |
+| 32 | 22 | 11 | 18,153 | 60,667 | 5,723 | 4,836 | 620 | 1,165 | 7,508 |
+| 64 | 43 | 21 | 31,167 | 146,139 | 11,483 | 9,828 | 1,260 | 2,285 | 15,028 |
+
+Setup figures are means over the roster: the lowest-numbered sensor sends
+`n - 1` ciphertexts and the highest receives `n - 1`. They exclude the peer
+certificates, which a deployment must also distribute or provision.
+
+Readings are 16 bytes per sensor per epoch at `d = 4`. At `n = 32` the
+aggregation overhead is therefore about 470 times the payload. The deal
+dominates: 36% of it is share commitments, 44% sealed shares and 17%
+recovery hints. Sub-clusters of eight (Candidate 3 below) cut the per-epoch
+cost to a quarter and are the practical route for IEEE 802.15.4 radios.
+
 ## Problem
 The current GarudaNet design uses a complete pairwise mask graph:
 every pair of nodes in the cluster shares a unique seed. For `n=32`,
@@ -29,7 +59,10 @@ communicated; each node recomputes the mask on the fly.
   topology and epoch. Churn only requires broadcasting the new
   topology hash.
 - **Cons**: Compromise of the topology hash + one node's PRF key
-  reveals all pairwise masks. PRF must be keyed per-sensor.
+  reveals all pairwise masks. PRF must be keyed per-sensor. A key held
+  by one sensor cannot give two sensors a shared mask that the gateway
+  does not know, so this candidate is not private against the gateway.
+  It is listed for completeness and should not be adopted.
 - **Estimated pairwise reduction at n=32**: 496 → 0 stored seeds
   (one PRF key per node)
 
@@ -50,10 +83,11 @@ Before picking, benchmark:
 2. Expected churn rate (joins + leaves per rekey interval).
 3. Physical topology (are nodes within range of all peers?).
 
-**Default recommendation for v1**: Keep the complete graph for
-simplicity. If storage pressure arises, adopt Candidate 2
-(PRF masks) as it requires no protocol changes to the aggregation
-round structure — only the seed derivation changes.
+**Default recommendation for v1**: Keep the complete graph, which is
+what the privacy proof in `secagg-privacy.md` covers. If traffic or
+storage pressure arises, adopt Candidate 3 (hierarchical clusters of at
+most eight), which keeps the proof per sub-cluster. Candidate 1 changes
+the connectivity argument of the proof and needs its own analysis.
 
 ## Recovery Scheduling
 - Prioritize share multicasts: send missing shares before redundant

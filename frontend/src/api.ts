@@ -125,6 +125,12 @@ export interface ResearchBenchmark {
     worst_ns: number
     aggregate_correct: boolean
     estimated_pairwise_seed_bytes: number
+    threshold: number
+    collusion_bound: number
+    share_deal_bytes: number
+    share_delivery_bytes: number
+    roster_echo_bytes: number
+    unmask_release_bytes: number
   }>
   packet_loss: Array<{
     packet_loss_percent: number

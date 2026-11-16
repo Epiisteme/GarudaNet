@@ -100,3 +100,61 @@ cryptographic secrecy. Those require refinement mapping, hardware evidence,
 and the Tamarin/implementation tests respectively. Model values represent
 authenticated or unauthenticated packets; the cryptographic reason a packet
 has that status is intentionally abstracted.
+
+## Secure-aggregation release rules
+
+`GarudaNetSecAgg.tla` is a separate, small model of rounds 2 to 4 of the
+aggregation epoch in `backend/src/aggregation.rs`. It checks the counting
+argument behind input privacy, which `security/secagg-privacy.md` proves on
+paper as Lemmas 1 to 3.
+
+The adversary is the transition relation. It chooses the participant set
+each honest sensor masks against and the roster each honest sensor is shown,
+independently per sensor and in any order. Corrupt sensors echo every roster
+and surrender every share. Cryptography is abstracted: echo tags cannot be
+forged and sealed shares reveal nothing.
+
+Invariants:
+
+- `UniqueRoster`: every honest release in the epoch refers to one roster.
+- `NeverBoth`: the adversary never reaches the threshold for both the
+  self-mask seed and the recovery seed of one honest sensor.
+- `NoExposure`: no honest sensor has its self-mask seed and every pairwise
+  seed in its mask set known to the adversary.
+
+```sh
+scripts/fetch-tla-tools.sh
+scripts/run-secagg-model.sh
+```
+
+| Profile | Sensors | Threshold | Colluding | Expected |
+| --- | ---: | ---: | ---: | --- |
+| `safe_n3_t2_c0` | 3 | 2 | 0 | no error |
+| `safe_n4_t3_c0` | 4 | 3 | 0 | no error |
+| `safe_n4_t3_c1` | 4 | 3 | 1 | no error |
+| `safe_n5_t4_c2` | 5 | 4 | 2 | no error |
+| `safe_n5_t3_c0` | 5 | 3 | 0 | no error |
+| `safe_n6_t4_c1` | 6 | 4 | 1 | no error |
+| `reach_self_seed` | 4 | 3 | 1 | `NoSelfSeedRecovered` violated |
+| `reach_recovery_seed` | 4 | 3 | 0 | `NoRecoverySeedRecovered` violated |
+| `mutant_no_echo_quorum` | 5 | 3 | 0 | `NoExposure` violated |
+| `mutant_echo_twice` | 3 | 2 | 0 | `NeverBoth` violated |
+| `mutant_threshold_too_low` | 4 | 2 | 0 | `NeverBoth` violated |
+| `mutant_threshold_too_low_colluding` | 3 | 2 | 1 | `NeverBoth` violated |
+| `mutant_dropouts_release` | 3 | 2 | 0 | `NoExposure` violated |
+| `mutant_participants_unchecked` | 3 | 2 | 0 | `NoExposure` violated |
+
+Every safe profile except `safe_n4_t3_c0` sits exactly on the bound
+`2t = n + c + 1`. The two reachability profiles show the invariants are not
+vacuous: seeds are reconstructed in ordinary runs. Each mutant switches off
+one rule of `SecAggNode::echo` or `SecAggNode::release`, or picks a threshold
+with `2t <= n + c`, and must produce a counterexample.
+
+`mutant_no_echo_quorum` is the instructive one. `NeverBoth` still holds in
+it. The aggregator shows three different rosters to four sensors and
+combines their releases to unmask a fifth, which is asked for nothing. The
+echo quorum prevents this by forcing all honest releases onto one roster.
+
+Honest sensors are declared symmetric, which is sound for these invariants.
+The results are exhaustive for the listed sizes only. They do not cover
+larger rosters, the cryptographic assumptions, or the Rust implementation.

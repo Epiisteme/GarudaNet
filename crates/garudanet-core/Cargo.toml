@@ -12,3 +12,4 @@ zephyr = []
 riot = []
 
 [dependencies]
+ascon-hash = { version = "0.4", default-features = false }

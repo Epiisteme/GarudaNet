@@ -53,5 +53,5 @@ policy = "Before publication or certification, pin each NIST ACVP/KAT corpus ver
 [ci]
 host_test_command = "cargo test --workspace --all-features --offline"
 board_test_command = "scripts/run-pqm4.sh"
-fuzz_test_command = "cargo fuzz run --all-features --offline -j 4 -- -max_total_time=300"
+fuzz_test_command = "scripts/run-fuzz.sh 300"
 kat_comparison_job = "CI job compares host KAT output vs board KAT output for every pinned scheme."

@@ -80,6 +80,9 @@ frontend/dist/
 .vite/
 artifacts/
 .tools/
+fuzz/corpus/
+fuzz/artifacts/
+fuzz/coverage/
 
 # Jupyter Notebook
 .ipynb_checkpoints

@@ -16,6 +16,8 @@ pub mod error;
 pub mod fragment;
 pub mod frame;
 pub mod join;
+#[cfg(feature = "pqc")]
+pub mod mask_keys;
 pub mod persistence;
 #[cfg(feature = "pqc")]
 pub mod pqc;

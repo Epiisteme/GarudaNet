@@ -1,22 +1,29 @@
 //! Executable authenticated multi-sensor WSN transactions.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    Digest, NodeId, Reading, Seed,
+    Digest, Epoch, NodeId, Reading,
     accumulator::Witness,
-    aggregation::{MaskingNode, RecoveryShares, Submission},
+    aggregation::{
+        OsEntropy, RosterEcho, SecAggNode, ShareDeal, ShareDelivery, Submission, SurvivorRoster,
+        UnmaskRelease, collusion_bound,
+    },
     error::{Error, Result},
     frame::{Header, MessageType, ReplayWindow, open_frame, seal_frame},
     join::{DeviceCertificate, DeviceRole, JoinParameters, LinkKeyState, SessionKeys},
+    mask_keys::{PeerDirectory, establish_pairwise_roots},
     pqc::{MlDsa44Identity, MlDsa65Identity, MlDsa65Verifier},
     pqc_join::{JoinEvidence, SensorJoin, gateway_accept_request, issue_ml_dsa_certificate},
-    protocol::{Aggregator, AttestationSigner, AttestationVerifier, GatewayPolicy},
-    shamir::split,
+    protocol::{
+        Aggregator, Attestation, AttestationSigner, AttestationVerifier, GatewayPolicy,
+        SignedSurvivorRoster,
+    },
 };
 
 const CLUSTER: u8 = 1;
 const EPOCH: u32 = 1;
+const MASK_KEY_GENERATION: u32 = 1;
 const GATEWAY_ID: NodeId = 100;
 const UPLINK: u8 = 0;
 
@@ -32,6 +39,25 @@ pub struct SensorDemoReport {
     pub replay_rejected: bool,
     pub authenticated_joins: usize,
     pub rekey_generation: u32,
+    /// Pairwise mask roots established end to end between sensors.
+    pub pairwise_roots: usize,
+    /// Bytes the sensors transmitted to establish those roots.
+    pub mask_key_uplink_bytes: usize,
+    /// Bytes the gateway relayed to the sensors during establishment.
+    pub mask_key_relay_bytes: usize,
+    /// Size of one sensor's per-epoch share deal.
+    pub share_deal_bytes: usize,
+    /// Size of one survivor's per-epoch share release.
+    pub unmask_release_bytes: usize,
+    /// Colluding sensors tolerated in addition to the gateway.
+    pub collusion_bound: usize,
+    /// A release carrying a forged share was rejected by the aggregator.
+    pub forged_share_rejected: bool,
+    /// Aggregate of a second epoch in which the last sensor dropped after
+    /// masking. `None` when the roster is too small to lose a sensor.
+    pub dropout_epoch_aggregate: Option<Reading>,
+    /// Aggregate of the third epoch, in which that sensor returned.
+    pub rejoined_epoch_aggregate: Option<Reading>,
 }
 
 /// Compatibility alias for callers of the original two-node demonstration.
@@ -117,8 +143,9 @@ pub fn run_two_node_gateway_demo() -> Result<TwoNodeDemoReport> {
 }
 
 /// Runs the secure transaction with caller-provided two-dimensional readings.
-/// The same authenticated join, masking, AEAD, replay, attestation, witness,
-/// and make-before-break rekey path is exercised for every invocation.
+/// The same authenticated join, pairwise mask-key establishment, masking,
+/// AEAD, replay, attestation, witness, and make-before-break rekey path is
+/// exercised for every invocation.
 pub fn run_two_node_gateway_demo_with_readings(
     node_readings: [Reading; 2],
 ) -> Result<TwoNodeDemoReport> {
@@ -142,8 +169,180 @@ pub fn run_five_node_gateway_demo_with_readings(
     run_gateway_demo_with_readings(node_readings.into())
 }
 
-/// Executes the authenticated join, protected R1 upload, threshold unmasking,
-/// witness verification, replay/tamper checks, and rekey for every participant.
+struct EpochOutcome {
+    attestation: Attestation,
+    witnesses: usize,
+    frame_bytes: Vec<usize>,
+    forged_share_rejected: bool,
+    share_deal_bytes: usize,
+    unmask_release_bytes: usize,
+}
+
+struct Cluster<'a> {
+    node_ids: &'a [NodeId],
+    nodes: &'a mut [SecAggNode],
+    node_links: &'a [LinkKeyState],
+    gateway_links: &'a [LinkKeyState],
+    replay_windows: &'a mut [ReplayWindow],
+    coordinator: &'a mut Aggregator,
+    gateway: &'a mut GatewayPolicy,
+    gateway_identity: &'a MlDsa65Identity,
+}
+
+/// Runs one aggregation epoch end to end. Every protocol object crosses its
+/// wire encoding, masked inputs travel in Ascon frames, and `lost` names the
+/// sensors whose masked input never reaches the gateway.
+fn run_epoch(
+    cluster: &mut Cluster<'_>,
+    epoch: Epoch,
+    readings: &[Reading],
+    lost: &BTreeSet<NodeId>,
+) -> Result<EpochOutcome> {
+    let gateway_verifier = cluster.gateway_identity.verifier();
+    let mut rng = OsEntropy;
+
+    // Rounds 0 and 1: advertise, then collect one share deal per sensor and
+    // route each sealed share pair to its holder.
+    cluster.coordinator.advertise(epoch)?;
+    let mut share_deal_bytes = 0;
+    for node in cluster.nodes.iter_mut() {
+        let wire = node.deal(epoch, &mut rng)?.encode()?;
+        share_deal_bytes = wire.len();
+        cluster.coordinator.accept_deal(ShareDeal::decode(&wire)?)?;
+    }
+    let participants = cluster.coordinator.close_dealing()?;
+    for node in cluster.nodes.iter_mut() {
+        for delivery in cluster.coordinator.deliveries_for(node.id())? {
+            node.receive_share(&ShareDelivery::decode(&delivery.encode()?)?)?;
+        }
+    }
+
+    // Round 2: masked inputs in authenticated, replay-protected frames.
+    let mut frames = Vec::with_capacity(cluster.nodes.len());
+    for (index, node) in cluster.nodes.iter_mut().enumerate() {
+        let submission = node.mask(&participants, &readings[index])?;
+        frames.push(seal_frame(
+            Header {
+                message_type: MessageType::R2,
+                cluster: CLUSTER,
+                source: cluster.node_ids[index],
+                epoch,
+                sequence: 1,
+            },
+            UPLINK,
+            &cluster.node_links[index].active().uplink,
+            &encode_submission(&submission),
+        )?);
+    }
+
+    let mut tampered = frames[0].clone();
+    let last = tampered.last_mut().ok_or(Error::InvalidFrame)?;
+    *last ^= 1;
+    if !matches!(
+        open_frame(&tampered, UPLINK, &cluster.gateway_links[0].active().uplink),
+        Err(Error::Authentication)
+    ) {
+        return Err(Error::Integrity);
+    }
+
+    let mut received = Vec::with_capacity(frames.len());
+    for (index, frame) in frames.iter().enumerate() {
+        if lost.contains(&cluster.node_ids[index]) {
+            continue;
+        }
+        let header = Header::decode(frame)?;
+        cluster.replay_windows[index].precheck(epoch, header.epoch, header.sequence)?;
+        let (opened_header, plaintext) =
+            open_frame(frame, UPLINK, &cluster.gateway_links[index].active().uplink)?;
+        cluster.replay_windows[index].commit(epoch, header.epoch, header.sequence)?;
+        if opened_header.message_type != MessageType::R2
+            || opened_header.source != cluster.node_ids[index]
+            || opened_header.cluster != CLUSTER
+        {
+            return Err(Error::InvalidFrame);
+        }
+        let submission = decode_submission(opened_header.source, &plaintext)?;
+        cluster.coordinator.submit(submission.clone())?;
+        received.push(submission);
+    }
+    if !matches!(
+        cluster.replay_windows[0].precheck(epoch, epoch, 1),
+        Err(Error::Replay)
+    ) {
+        return Err(Error::Replay);
+    }
+
+    // Round 3: the gateway signs the roster. Each survivor checks that
+    // signature, then echoes the roster to every other survivor under a
+    // pairwise key the gateway does not hold.
+    let signed: SignedSurvivorRoster = cluster
+        .coordinator
+        .freeze_roster(cluster.gateway_identity)?
+        .clone();
+    let roster = SurvivorRoster::decode(&signed.roster.encode()?)?;
+    signed.verify(&gateway_verifier)?;
+    for node in cluster.nodes.iter_mut() {
+        if roster.survivors.contains(&node.id()) {
+            let echoes = node.echo(&roster)?;
+            cluster.coordinator.relay_echoes(node.id(), &echoes)?;
+        }
+    }
+
+    // Round 4: a survivor that holds a quorum of echoes releases one share
+    // per participant. The aggregator verifies every share against the
+    // dealer's commitments.
+    let mut forged_share_rejected = false;
+    let mut unmask_release_bytes = 0;
+    for node in cluster.nodes.iter_mut() {
+        if !roster.survivors.contains(&node.id()) {
+            continue;
+        }
+        let mut echoes = Vec::new();
+        for echo in cluster.coordinator.echoes_for(node.id()) {
+            echoes.push(RosterEcho::decode(&echo.encode())?);
+        }
+        let wire = node.release(&roster, &echoes)?.encode()?;
+        unmask_release_bytes = wire.len();
+        let release = UnmaskRelease::decode(&wire)?;
+        if !forged_share_rejected {
+            // Demonstrate the check once: a single flipped bit in one share
+            // makes the whole release unacceptable.
+            let mut forged = release.clone();
+            if let Some(share) = forged.self_mask_shares.values_mut().next() {
+                share.value[0] ^= 1;
+            }
+            forged_share_rejected =
+                cluster.coordinator.accept_release(forged) == Err(Error::InvalidShare);
+            if !forged_share_rejected {
+                return Err(Error::Integrity);
+            }
+        }
+        cluster.coordinator.accept_release(release)?;
+    }
+    let (attestation, accumulator) = cluster.coordinator.finalize(cluster.gateway_identity)?;
+
+    let witnesses: Vec<Witness> = received
+        .iter()
+        .map(|submission| accumulator.witness(submission.node, submission.commitment))
+        .collect::<Result<_>>()?;
+    cluster.gateway.verify_with_witnesses_and_advance(
+        &attestation,
+        &witnesses,
+        &gateway_verifier,
+    )?;
+    Ok(EpochOutcome {
+        attestation,
+        witnesses: witnesses.len(),
+        frame_bytes: frames.iter().map(Vec::len).collect(),
+        forged_share_rejected,
+        share_deal_bytes,
+        unmask_release_bytes,
+    })
+}
+
+/// Executes the authenticated joins, the sensor-to-sensor mask-key
+/// establishment, up to three aggregation epochs (all present, one dropout,
+/// dropout returned), witness verification, and a make-before-break rekey.
 pub fn run_gateway_demo_with_readings(node_readings: Vec<Reading>) -> Result<SensorDemoReport> {
     let participant_count = node_readings.len();
     if !(2..=64).contains(&participant_count) {
@@ -158,28 +357,6 @@ pub fn run_gateway_demo_with_readings(node_readings: Vec<Reading>) -> Result<Sen
     }
     let threshold = participant_count / 2 + 1;
     let node_ids: Vec<NodeId> = (1..=participant_count as NodeId).collect();
-    let self_seeds: Vec<Seed> = node_ids
-        .iter()
-        .map(|id| [0x10u8.wrapping_add(*id as u8); 32])
-        .collect();
-    let mut nodes: Vec<MaskingNode> = node_ids
-        .iter()
-        .enumerate()
-        .map(|(index, id)| MaskingNode {
-            id: *id,
-            self_seed: self_seeds[index],
-            pairwise: BTreeMap::new(),
-        })
-        .collect();
-    for left in 0..participant_count {
-        for right in (left + 1)..participant_count {
-            let seed = [0x55u8
-                .wrapping_add((left as u8).wrapping_mul(17))
-                .wrapping_add((right as u8).wrapping_mul(31)); 32];
-            nodes[left].pairwise.insert(node_ids[right], seed);
-            nodes[right].pairwise.insert(node_ids[left], seed);
-        }
-    }
 
     let provisioning_authority = MlDsa65Identity::generate();
     let provisioning_verifier = MlDsa65Verifier::from_signing_key(&provisioning_authority);
@@ -211,6 +388,10 @@ pub fn run_gateway_demo_with_readings(node_readings: Vec<Reading>) -> Result<Sen
         cluster: Default::default(),
         suite_id: 0x01,
     };
+    let mut join_nonces = vec![[0u8; 32]; participant_count + 1];
+    for nonce in join_nonces.iter_mut() {
+        crate::crypto::os_random(nonce)?;
+    }
     let joins: Vec<_> = (0..participant_count)
         .map(|index| {
             execute_authenticated_join(
@@ -220,7 +401,7 @@ pub fn run_gateway_demo_with_readings(node_readings: Vec<Reading>) -> Result<Sen
                 &gateway_certificate,
                 &provisioning_verifier,
                 parameters.clone(),
-                [0x40u8.wrapping_add(index as u8); 32],
+                join_nonces[index],
             )
         })
         .collect::<Result<_>>()?;
@@ -233,104 +414,64 @@ pub fn run_gateway_demo_with_readings(node_readings: Vec<Reading>) -> Result<Sen
         .map(|join| LinkKeyState::new(join.1.clone()))
         .collect();
 
-    let local_submissions: Vec<_> = nodes
-        .iter()
-        .zip(&node_readings)
-        .map(|(node, reading)| node.mask(EPOCH, reading))
-        .collect();
-    let frames: Vec<_> = (0..participant_count)
-        .map(|index| {
-            seal_frame(
-                Header {
-                    message_type: MessageType::R1,
-                    cluster: CLUSTER,
-                    source: node_ids[index],
-                    epoch: EPOCH,
-                    sequence: 1,
-                },
-                UPLINK,
-                &node_link_states[index].active().uplink,
-                &encode_submission(&local_submissions[index]),
-            )
-        })
+    // Sensors establish pairwise mask roots with each other. The gateway
+    // relays the signed ML-KEM objects and learns none of the roots.
+    let directory = PeerDirectory::verified(
+        sensor_certificates.iter().cloned(),
+        EPOCH,
+        &BTreeSet::new(),
+        &provisioning_verifier,
+    )?;
+    let identities: BTreeMap<NodeId, &MlDsa44Identity> =
+        node_ids.iter().copied().zip(&sensor_identities).collect();
+    let (roots, mask_key_bytes) =
+        establish_pairwise_roots(CLUSTER, MASK_KEY_GENERATION, &directory, &identities)?;
+    let pairwise_roots = roots.values().map(|own| own.peers().len()).sum::<usize>() / 2;
+    let mut nodes: Vec<SecAggNode> = roots
+        .into_values()
+        .map(|roots| SecAggNode::new(roots, threshold))
         .collect::<Result<_>>()?;
-
-    let mut tampered = frames[0].clone();
-    let last = tampered.last_mut().ok_or(Error::InvalidFrame)?;
-    *last ^= 1;
-    let tamper_rejected = matches!(
-        open_frame(&tampered, UPLINK, &gateway_link_states[0].active().uplink,),
-        Err(Error::Authentication)
-    );
-    if !tamper_rejected {
-        return Err(Error::Integrity);
-    }
 
     let mut replay_windows: Vec<_> = (0..participant_count)
         .map(|_| ReplayWindow::default())
         .collect();
-    let mut received = Vec::with_capacity(participant_count);
-    for index in 0..participant_count {
-        let header = Header::decode(&frames[index])?;
-        replay_windows[index].precheck(EPOCH, header.epoch, header.sequence)?;
-        let (opened_header, plaintext) = open_frame(
-            &frames[index],
-            UPLINK,
-            &gateway_link_states[index].active().uplink,
-        )?;
-        replay_windows[index].commit(EPOCH, header.epoch, header.sequence)?;
-        if opened_header.message_type != MessageType::R1
-            || opened_header.source != node_ids[index]
-            || opened_header.cluster != CLUSTER
-        {
-            return Err(Error::InvalidFrame);
-        }
-        received.push(decode_submission(opened_header.source, &plaintext)?);
-    }
-    let replay_rejected = matches!(
-        replay_windows[0].precheck(EPOCH, EPOCH, 1),
-        Err(Error::Replay)
-    );
-    if !replay_rejected {
-        return Err(Error::Replay);
-    }
-
-    let gateway_verifier = gateway_identity.verifier();
-    let mut coordinator = Aggregator::new(node_ids.clone(), threshold, 2, [0; 32])?;
-    coordinator.advertise(EPOCH)?;
-    for submission in &received {
-        coordinator.submit(submission.clone())?;
-    }
-    coordinator.freeze_roster(&gateway_identity)?;
-
-    let survivor_self = node_ids
-        .iter()
-        .enumerate()
-        .map(|(index, node)| {
-            let random = vec![0x80u8.wrapping_add(index as u8); (threshold - 1) * 32];
-            let shares = split(
-                &self_seeds[index],
-                threshold as u8,
-                participant_count as u8,
-                &random,
-            )?;
-            Ok((*node, shares))
-        })
-        .collect::<Result<BTreeMap<_, _>>>()?;
-    let (attestation, accumulator) = coordinator.finalize_from_shares(
-        RecoveryShares {
-            survivor_self,
-            dropout_pairwise: BTreeMap::new(),
-        },
-        &gateway_identity,
+    let mut coordinator = Aggregator::new(
+        CLUSTER,
+        MASK_KEY_GENERATION,
+        node_ids.clone(),
+        threshold,
+        2,
+        [0; 32],
     )?;
+    let mut gateway = GatewayPolicy::new(node_ids.clone(), threshold, 2, 0, [0; 32])?;
+    let mut cluster = Cluster {
+        node_ids: &node_ids,
+        nodes: &mut nodes,
+        node_links: &node_link_states,
+        gateway_links: &gateway_link_states,
+        replay_windows: &mut replay_windows,
+        coordinator: &mut coordinator,
+        gateway: &mut gateway,
+        gateway_identity: &gateway_identity,
+    };
 
-    let witnesses: Vec<Witness> = received
-        .iter()
-        .map(|submission| accumulator.witness(submission.node, submission.commitment))
-        .collect::<Result<_>>()?;
-    let mut gateway = GatewayPolicy::new(node_ids, threshold, 2, 0, [0; 32])?;
-    gateway.verify_with_witnesses_and_advance(&attestation, &witnesses, &gateway_verifier)?;
+    // Epoch 1: every sensor contributes.
+    let first = run_epoch(&mut cluster, EPOCH, &node_readings, &BTreeSet::new())?;
+
+    // Epoch 2: the last sensor deals and masks, then its input is lost. The
+    // survivors' releases recover only that sensor's epoch-2 pairwise seeds.
+    // Epoch 3: the sensor returns and is masked by seeds never revealed.
+    let (dropout_epoch_aggregate, rejoined_epoch_aggregate) = if participant_count > threshold {
+        let dropped = BTreeSet::from([node_ids[participant_count - 1]]);
+        let second = run_epoch(&mut cluster, EPOCH + 1, &node_readings, &dropped)?;
+        let third = run_epoch(&mut cluster, EPOCH + 2, &node_readings, &BTreeSet::new())?;
+        (
+            Some(second.attestation.aggregate),
+            Some(third.attestation.aggregate),
+        )
+    } else {
+        (None, None)
+    };
 
     // Make-before-break rekey: the old active keys remain usable while a
     // complete fresh authenticated join establishes the pending generation.
@@ -342,7 +483,7 @@ pub fn run_gateway_demo_with_readings(node_readings: Vec<Reading>) -> Result<Sen
         &gateway_certificate,
         &provisioning_verifier,
         parameters,
-        [0x90; 32],
+        join_nonces[participant_count],
     )?;
     node_link_states[0].begin_rekey(new_sensor_keys)?;
     gateway_link_states[0].begin_rekey(new_gateway_keys)?;
@@ -359,18 +500,28 @@ pub fn run_gateway_demo_with_readings(node_readings: Vec<Reading>) -> Result<Sen
 
     Ok(SensorDemoReport {
         node_readings,
-        aggregate: attestation.aggregate,
-        encrypted_frame_bytes: frames.iter().map(Vec::len).collect(),
+        aggregate: first.attestation.aggregate,
+        encrypted_frame_bytes: first.frame_bytes,
         kem_ciphertext_bytes: joins
             .iter()
             .map(|join| join.2.kem_ciphertext_bytes)
             .collect(),
-        survivor_bitmap: attestation.survivor_bitmap,
-        witness_count: witnesses.len(),
-        tamper_rejected,
-        replay_rejected,
+        survivor_bitmap: first.attestation.survivor_bitmap,
+        witness_count: first.witnesses,
+        // `run_epoch` returns an error unless both rejections occurred.
+        tamper_rejected: true,
+        replay_rejected: true,
         authenticated_joins: participant_count + 1,
         rekey_generation: node_link_states[0].generation(),
+        pairwise_roots,
+        mask_key_uplink_bytes: mask_key_bytes.uplink(),
+        mask_key_relay_bytes: mask_key_bytes.deliveries,
+        share_deal_bytes: first.share_deal_bytes,
+        unmask_release_bytes: first.unmask_release_bytes,
+        collusion_bound: collusion_bound(participant_count, threshold),
+        forged_share_rejected: first.forged_share_rejected,
+        dropout_epoch_aggregate,
+        rejoined_epoch_aggregate,
     })
 }
 
@@ -389,6 +540,10 @@ mod tests {
         assert!(report.replay_rejected);
         assert_eq!(report.authenticated_joins, 3);
         assert_eq!(report.rekey_generation, 1);
+        assert_eq!(report.pairwise_roots, 1);
+        assert!(report.forged_share_rejected);
+        // Two of two cannot lose a sensor.
+        assert_eq!(report.dropout_epoch_aggregate, None);
     }
 
     #[test]
@@ -403,5 +558,20 @@ mod tests {
         assert!(report.replay_rejected);
         assert_eq!(report.authenticated_joins, 6);
         assert_eq!(report.rekey_generation, 1);
+    }
+
+    #[test]
+    fn pairwise_roots_are_established_and_dropout_recovery_is_exact() {
+        let report = run_five_node_gateway_demo().unwrap();
+        assert_eq!(report.pairwise_roots, 10);
+        assert_eq!(report.collusion_bound, 0);
+        assert!(report.forged_share_rejected);
+        assert_eq!(report.share_deal_bytes, ShareDeal::encoded_len(5));
+        assert_eq!(report.unmask_release_bytes, UnmaskRelease::encoded_len(5));
+        assert!(report.mask_key_uplink_bytes > 5 * 3_229);
+        assert!(report.mask_key_relay_bytes > 10 * 768);
+        // Sensor 5 ([23, 57]) drops in the second epoch and returns in the third.
+        assert_eq!(report.dropout_epoch_aggregate, Some(vec![91, 215]));
+        assert_eq!(report.rejoined_epoch_aggregate, Some(vec![114, 272]));
     }
 }

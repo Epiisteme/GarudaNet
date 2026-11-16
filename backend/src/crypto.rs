@@ -47,6 +47,40 @@ pub fn derive_key(
     prk.zeroize();
 }
 
+/// Labelled derivation from a 32-byte secret. The label is length-framed so
+/// that distinct `(label, context)` pairs can never produce the same input.
+pub fn kdf(secret: &Seed, label: &[u8], context: &[u8], output: &mut [u8]) {
+    let label_len = [u8::try_from(label.len()).expect("KDF labels are short constants")];
+    xof(
+        &[secret, b"EPICWSN-v1/kdf", &label_len, label, context],
+        output,
+    );
+}
+
+/// Keyed Ascon-Hash256 tag. A fixed-length key prefix on a sponge hash is a
+/// sound MAC, unlike the same construction on a Merkle-Damgard hash.
+pub fn mac(key: &Seed, label: &[u8], message: &[u8]) -> Digest {
+    let label_len = [u8::try_from(label.len()).expect("MAC labels are short constants")];
+    hash(&[b"EPICWSN-v1/mac", key, &label_len, label, message])
+}
+
+/// Constant-time equality for authentication tags and other secrets.
+pub fn ct_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (a, b) in left.iter().zip(right) {
+        difference |= a ^ b;
+    }
+    core::hint::black_box(difference) == 0
+}
+
+/// Fills `output` from the operating-system entropy source.
+pub fn os_random(output: &mut [u8]) -> Result<()> {
+    getrandom::fill(output).map_err(|_| Error::Entropy)
+}
+
 pub fn ratchet(key: &mut AeadKey, next_epoch: Epoch) {
     let mut old = *key;
     xof(&[&old, b"ratchet", &next_epoch.to_le_bytes()], key);
@@ -115,6 +149,29 @@ mod tests {
         let ct = seal(&key, &n, b"header", b"reading").unwrap();
         assert_eq!(open(&key, &n, b"header", &ct).unwrap(), b"reading");
         assert_eq!(open(&key, &n, b"tampered", &ct), Err(Error::Authentication));
+    }
+
+    #[test]
+    fn kdf_and_mac_separate_labels_and_contexts() {
+        let secret = [9; 32];
+        let mut first = [0u8; 32];
+        let mut second = [0u8; 32];
+        kdf(&secret, b"ab", b"c", &mut first);
+        kdf(&secret, b"a", b"bc", &mut second);
+        assert_ne!(first, second);
+        assert_ne!(mac(&secret, b"ab", b"c"), mac(&secret, b"a", b"bc"));
+        assert!(ct_eq(&first, &first));
+        assert!(!ct_eq(&first, &second));
+        assert!(!ct_eq(&first, &first[..31]));
+    }
+
+    #[test]
+    fn os_entropy_is_available_and_not_constant() {
+        let mut first = [0u8; 32];
+        let mut second = [0u8; 32];
+        os_random(&mut first).unwrap();
+        os_random(&mut second).unwrap();
+        assert_ne!(first, second);
     }
 
     #[test]

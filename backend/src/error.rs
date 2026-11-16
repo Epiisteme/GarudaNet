@@ -32,6 +32,10 @@ pub enum Error {
     Persistence,
     #[error("cryptographic key erasure could not be verified")]
     KeyErasure,
+    #[error("entropy source failed")]
+    Entropy,
+    #[error("conflicting survivor roster for one epoch")]
+    Equivocation,
 }
 
 pub type Result<T> = core::result::Result<T, Error>;

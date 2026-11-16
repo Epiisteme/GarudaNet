@@ -1,42 +1,29 @@
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroize;
 
+pub use crate::aggregation::SurvivorRoster;
 use crate::{
     Digest, Epoch, NodeId, Reading, Seed,
     accumulator::{EpochAccumulator, Witness, verify_witness},
-    aggregation::{RecoveryShares, Submission, unmask},
+    aggregation::{
+        EpochContext, RosterEcho, SecretKind, ShareDeal, ShareDelivery, Submission, UnmaskRelease,
+        member_bitmap, unmask, validate_threshold,
+    },
     error::{Error, Result},
+    shamir::Share,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AggregatorState {
     Idle,
+    /// Epoch announced; share deals are being collected.
     Advertised,
+    /// Participant set fixed; masked inputs are being collected.
     Collecting,
     RosterCommitted,
     Unmasking,
     Finalized,
     Failed,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SurvivorRoster {
-    pub epoch: Epoch,
-    pub survivors: BTreeSet<NodeId>,
-    pub dropouts: BTreeSet<NodeId>,
-}
-
-impl SurvivorRoster {
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = self.epoch.to_le_bytes().to_vec();
-        for set in [&self.survivors, &self.dropouts] {
-            out.push(set.len() as u8);
-            for id in set {
-                out.extend_from_slice(&id.to_le_bytes());
-            }
-        }
-        out
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,14 +33,17 @@ pub struct SignedSurvivorRoster {
 }
 
 impl SignedSurvivorRoster {
-    pub fn signing_bytes(&self) -> Vec<u8> {
+    pub fn signing_bytes(&self) -> Result<Vec<u8>> {
         let mut out = b"EPICWSN-v1/survivor-roster".to_vec();
-        out.extend_from_slice(&self.roster.encode());
-        out
+        out.extend_from_slice(&self.roster.encode()?);
+        Ok(out)
     }
 
+    /// Authenticates the roster as coming from the aggregator. This protects
+    /// against outsiders only. Protection against an equivocating aggregator
+    /// comes from the pairwise roster echo in `aggregation::SecAggNode`.
     pub fn verify(&self, verifier: &impl AttestationVerifier) -> Result<()> {
-        if verifier.verify(&self.signing_bytes(), &self.signature) {
+        if verifier.verify(&self.signing_bytes()?, &self.signature) {
             Ok(())
         } else {
             Err(Error::Authentication)
@@ -91,49 +81,108 @@ pub trait AttestationSigner {
 pub trait AttestationVerifier {
     fn verify(&self, message: &[u8], signature: &[u8]) -> bool;
 }
+impl<T: AttestationSigner + ?Sized> AttestationSigner for &T {
+    fn sign(&self, message: &[u8]) -> Vec<u8> {
+        (**self).sign(message)
+    }
+}
 impl<T: AttestationVerifier + ?Sized> AttestationVerifier for Box<T> {
     fn verify(&self, message: &[u8], signature: &[u8]) -> bool {
         (**self).verify(message, signature)
     }
 }
 
+/// A released share that failed verification against the dealer's
+/// commitments. The holder is the party that supplied it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShareFault {
+    pub holder: NodeId,
+    pub dealer: NodeId,
+    pub kind: SecretKind,
+}
+
+/// Aggregator-side epoch state machine. The aggregator is not trusted for
+/// privacy: it only ever holds sealed shares, commitments, hints, masked
+/// inputs, and the shares that survivors choose to release.
 pub struct Aggregator {
     pub state: AggregatorState,
+    cluster: u8,
+    generation: u32,
     members: BTreeSet<NodeId>,
     threshold: usize,
     dimensions: usize,
     epoch: Epoch,
     previous_chain: Digest,
+    deals: BTreeMap<NodeId, ShareDeal>,
+    participants: BTreeSet<NodeId>,
     submissions: BTreeMap<NodeId, Submission>,
-    roster: Option<SurvivorRoster>,
     signed_roster: Option<SignedSurvivorRoster>,
+    echoes: Vec<RosterEcho>,
+    releases: BTreeMap<NodeId, UnmaskRelease>,
+    faults: Vec<ShareFault>,
 }
 
 impl Aggregator {
     pub fn new(
+        cluster: u8,
+        generation: u32,
         members: impl IntoIterator<Item = NodeId>,
         threshold: usize,
         dimensions: usize,
         previous_chain: Digest,
     ) -> Result<Self> {
         let members: BTreeSet<_> = members.into_iter().collect();
-        if threshold == 0 || threshold > members.len() || 2 * threshold <= members.len() {
-            return Err(Error::InvalidConfig("invalid aggregation threshold"));
+        validate_threshold(members.len(), threshold)?;
+        member_bitmap(&members)?;
+        if dimensions == 0 {
+            return Err(Error::InvalidConfig("aggregate needs one dimension"));
         }
         Ok(Self {
             state: AggregatorState::Idle,
+            cluster,
+            generation,
             members,
             threshold,
             dimensions,
             epoch: 0,
             previous_chain,
+            deals: BTreeMap::new(),
+            participants: BTreeSet::new(),
             submissions: BTreeMap::new(),
-            roster: None,
             signed_roster: None,
+            echoes: Vec::new(),
+            releases: BTreeMap::new(),
+            faults: Vec::new(),
         })
     }
 
-    pub fn advertise(&mut self, epoch: Epoch) -> Result<()> {
+    pub fn context(&self) -> EpochContext {
+        EpochContext {
+            cluster: self.cluster,
+            generation: self.generation,
+            epoch: self.epoch,
+            threshold: self.threshold as u8,
+        }
+    }
+
+    pub fn participants(&self) -> &BTreeSet<NodeId> {
+        &self.participants
+    }
+
+    /// Shares that failed verification in the current epoch.
+    pub fn share_faults(&self) -> &[ShareFault] {
+        &self.faults
+    }
+
+    fn roster(&self) -> Result<&SurvivorRoster> {
+        self.signed_roster
+            .as_ref()
+            .map(|signed| &signed.roster)
+            .ok_or(Error::InvalidState)
+    }
+
+    /// Round 0. Opens a new epoch and starts collecting share deals.
+    pub fn advertise(&mut self, epoch: Epoch) -> Result<EpochContext> {
         if self.state != AggregatorState::Idle
             && self.state != AggregatorState::Finalized
             && self.state != AggregatorState::Failed
@@ -144,30 +193,84 @@ impl Aggregator {
             return Err(Error::Replay);
         }
         self.epoch = epoch;
+        self.deals.clear();
+        self.participants.clear();
         self.submissions.clear();
-        self.roster = None;
         self.signed_roster = None;
-        self.state = AggregatorState::Collecting;
+        self.echoes.clear();
+        self.releases.clear();
+        self.faults.clear();
+        self.state = AggregatorState::Advertised;
+        Ok(self.context())
+    }
+
+    /// Round 1. Records one member's share deal for this epoch.
+    pub fn accept_deal(&mut self, deal: ShareDeal) -> Result<()> {
+        if self.state != AggregatorState::Advertised {
+            return Err(Error::InvalidState);
+        }
+        if deal.context != self.context() {
+            return Err(Error::RosterMismatch);
+        }
+        deal.validate(&self.members)?;
+        if self.deals.contains_key(&deal.dealer) {
+            return Err(Error::DuplicateId);
+        }
+        self.deals.insert(deal.dealer, deal);
         Ok(())
     }
 
+    /// Fixes the participant set to the members that dealt. Every survivor
+    /// masks against exactly this set.
+    pub fn close_dealing(&mut self) -> Result<BTreeSet<NodeId>> {
+        if self.state != AggregatorState::Advertised {
+            return Err(Error::InvalidState);
+        }
+        if self.deals.len() < self.threshold {
+            self.state = AggregatorState::Failed;
+            return Err(Error::Threshold {
+                got: self.deals.len(),
+                required: self.threshold,
+            });
+        }
+        self.participants = self.deals.keys().copied().collect();
+        self.state = AggregatorState::Collecting;
+        Ok(self.participants.clone())
+    }
+
+    /// Sealed share pairs that every other participant addressed to `holder`.
+    pub fn deliveries_for(&self, holder: NodeId) -> Result<Vec<ShareDelivery>> {
+        if self.state != AggregatorState::Collecting {
+            return Err(Error::InvalidState);
+        }
+        if !self.participants.contains(&holder) {
+            return Err(Error::RosterMismatch);
+        }
+        self.deals
+            .values()
+            .filter(|deal| deal.dealer != holder)
+            .map(|deal| deal.delivery_for(holder))
+            .collect()
+    }
+
+    /// Round 2. Records one participant's masked input.
     pub fn submit(&mut self, submission: Submission) -> Result<()> {
         if self.state != AggregatorState::Collecting {
             return Err(Error::InvalidState);
         }
-        if !self.members.contains(&submission.node) || submission.masked.len() != self.dimensions {
+        if !self.participants.contains(&submission.node)
+            || submission.masked.len() != self.dimensions
+        {
             return Err(Error::RosterMismatch);
         }
-        if self
-            .submissions
-            .insert(submission.node, submission)
-            .is_some()
-        {
+        if self.submissions.contains_key(&submission.node) {
             return Err(Error::DuplicateId);
         }
+        self.submissions.insert(submission.node, submission);
         Ok(())
     }
 
+    /// Round 3. Fixes and signs the survivor roster.
     pub fn freeze_roster(
         &mut self,
         signer: &impl AttestationSigner,
@@ -183,65 +286,195 @@ impl Aggregator {
                 required: self.threshold,
             });
         }
-        let dropouts = self.members.difference(&survivors).copied().collect();
-        let roster = SurvivorRoster {
-            epoch: self.epoch,
-            survivors,
-            dropouts,
-        };
         let mut signed = SignedSurvivorRoster {
-            roster: roster.clone(),
+            roster: SurvivorRoster {
+                context: self.context(),
+                participants: self.participants.clone(),
+                survivors,
+            },
             signature: Vec::new(),
         };
-        signed.signature = signer.sign(&signed.signing_bytes());
-        self.roster = Some(roster);
-        self.signed_roster = Some(signed);
+        signed.signature = signer.sign(&signed.signing_bytes()?);
         self.state = AggregatorState::RosterCommitted;
-        Ok(self.signed_roster.as_ref().unwrap())
+        Ok(self.signed_roster.insert(signed))
     }
 
-    pub fn finalize(
-        &mut self,
-        survivor_self_seeds: &BTreeMap<NodeId, Seed>,
-        dropout_pairwise: &BTreeMap<(NodeId, NodeId), Seed>,
-        signer: &impl AttestationSigner,
-    ) -> Result<(Attestation, EpochAccumulator)> {
+    /// Stores roster echoes from one survivor for relay. The aggregator
+    /// cannot verify or forge the tags; they are keyed between sensors.
+    pub fn relay_echoes(&mut self, sender: NodeId, echoes: &[RosterEcho]) -> Result<()> {
         if self.state != AggregatorState::RosterCommitted {
             return Err(Error::InvalidState);
         }
-        let roster = self.roster.as_ref().unwrap();
-        if self.signed_roster.is_none() {
-            return Err(Error::InvalidState);
-        }
-        if survivor_self_seeds.keys().copied().collect::<BTreeSet<_>>() != roster.survivors {
-            return Err(Error::RosterMismatch);
-        }
-        for &(survivor, dropout) in dropout_pairwise.keys() {
-            if !roster.survivors.contains(&survivor) || !roster.dropouts.contains(&dropout) {
-                return Err(Error::RosterMismatch);
-            }
-        }
-        let required_edges = roster.survivors.len() * roster.dropouts.len();
-        if dropout_pairwise.len() != required_edges
-            || roster.survivors.iter().any(|survivor| {
-                roster
-                    .dropouts
-                    .iter()
-                    .any(|dropout| !dropout_pairwise.contains_key(&(*survivor, *dropout)))
+        let roster = self.roster()?;
+        if !roster.survivors.contains(&sender)
+            || echoes.iter().any(|echo| {
+                echo.sender != sender
+                    || echo.recipient == sender
+                    || !roster.survivors.contains(&echo.recipient)
             })
         {
             return Err(Error::RosterMismatch);
         }
+        self.echoes.extend_from_slice(echoes);
+        Ok(())
+    }
+
+    pub fn echoes_for(&self, recipient: NodeId) -> Vec<RosterEcho> {
+        self.echoes
+            .iter()
+            .copied()
+            .filter(|echo| echo.recipient == recipient)
+            .collect()
+    }
+
+    /// Round 4. Verifies and records the shares one survivor releases. Every
+    /// share is checked against the dealer's commitments. A release with a
+    /// forged share, a share for the wrong secret kind, or a share from a
+    /// non-survivor is rejected as a whole and recorded as a fault.
+    pub fn accept_release(&mut self, release: UnmaskRelease) -> Result<()> {
+        if self.state != AggregatorState::RosterCommitted
+            && self.state != AggregatorState::Unmasking
+        {
+            return Err(Error::InvalidState);
+        }
+        let roster = self.roster()?;
+        let dropouts = roster.dropouts();
+        if !roster.survivors.contains(&release.holder)
+            || release.context != roster.context
+            || release.roster_digest != roster.digest()?
+            || release
+                .self_mask_shares
+                .keys()
+                .any(|dealer| !roster.survivors.contains(dealer))
+            || release
+                .recovery_shares
+                .keys()
+                .any(|dealer| !dropouts.contains(dealer))
+        {
+            return Err(Error::RosterMismatch);
+        }
+        if self.releases.contains_key(&release.holder) {
+            return Err(Error::DuplicateId);
+        }
+        let mut faults = Vec::new();
+        for (kind, shares) in [
+            (SecretKind::SelfMask, &release.self_mask_shares),
+            (SecretKind::Recovery, &release.recovery_shares),
+        ] {
+            for (dealer, share) in shares {
+                let deal = self.deals.get(dealer).ok_or(Error::RosterMismatch)?;
+                if u16::from(share.x) != release.holder
+                    || deal.verify_released(kind, share).is_err()
+                {
+                    faults.push(ShareFault {
+                        holder: release.holder,
+                        dealer: *dealer,
+                        kind,
+                    });
+                }
+            }
+        }
+        if !faults.is_empty() {
+            self.faults.extend(faults);
+            return Err(Error::InvalidShare);
+        }
+        self.releases.insert(release.holder, release);
         self.state = AggregatorState::Unmasking;
-        let submissions: Vec<_> = self.submissions.values().cloned().collect();
-        let aggregate = unmask(
-            self.epoch,
-            &submissions,
-            self.dimensions,
-            survivor_self_seeds,
-            dropout_pairwise,
-        )?;
-        let commitments = submissions.iter().map(|s| (s.node, s.commitment)).collect();
+        Ok(())
+    }
+
+    fn released_shares(&self, kind: SecretKind, dealer: NodeId) -> Vec<Share> {
+        self.releases
+            .values()
+            .filter_map(|release| match kind {
+                SecretKind::SelfMask => release.self_mask_shares.get(&dealer),
+                SecretKind::Recovery => release.recovery_shares.get(&dealer),
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn reconstruct(&self, kind: SecretKind, dealer: NodeId) -> Result<Seed> {
+        let shares = self.released_shares(kind, dealer);
+        if shares.len() < self.threshold {
+            return Err(Error::Threshold {
+                got: shares.len(),
+                required: self.threshold,
+            });
+        }
+        self.deals
+            .get(&dealer)
+            .ok_or(Error::RosterMismatch)?
+            .reconstruct(kind, &shares)
+    }
+
+    fn recover_and_unmask(&self) -> Result<Reading> {
+        let roster = self.roster()?;
+        let mut self_seeds = BTreeMap::new();
+        let mut pair_seeds = BTreeMap::new();
+        let result = (|| {
+            for survivor in &roster.survivors {
+                self_seeds.insert(
+                    *survivor,
+                    self.reconstruct(SecretKind::SelfMask, *survivor)?,
+                );
+            }
+            for dropout in roster.dropouts() {
+                let mut recovery = self.reconstruct(SecretKind::Recovery, dropout)?;
+                let deal = self.deals.get(&dropout).ok_or(Error::RosterMismatch)?;
+                for survivor in &roster.survivors {
+                    let seed = deal.recovered_pair_seed(&recovery, *survivor);
+                    match seed {
+                        Ok(seed) => pair_seeds.insert((*survivor, dropout), seed),
+                        Err(error) => {
+                            recovery.zeroize();
+                            return Err(error);
+                        }
+                    };
+                }
+                recovery.zeroize();
+            }
+            let submissions: Vec<_> = self.submissions.values().cloned().collect();
+            unmask(
+                self.epoch,
+                &roster.participants,
+                &submissions,
+                self.dimensions,
+                &self_seeds,
+                &pair_seeds,
+            )
+        })();
+        self_seeds.values_mut().for_each(Seed::zeroize);
+        pair_seeds.values_mut().for_each(Seed::zeroize);
+        result
+    }
+
+    /// Reconstructs the epoch secrets from verified releases, removes the
+    /// masks and signs the aggregate. Returns `Threshold` while too few
+    /// releases have arrived; the caller may add releases and retry. Any
+    /// verification failure ends the epoch in `Failed`.
+    pub fn finalize(
+        &mut self,
+        signer: &impl AttestationSigner,
+    ) -> Result<(Attestation, EpochAccumulator)> {
+        if self.state != AggregatorState::RosterCommitted
+            && self.state != AggregatorState::Unmasking
+        {
+            return Err(Error::InvalidState);
+        }
+        let aggregate = match self.recover_and_unmask() {
+            Ok(aggregate) => aggregate,
+            Err(error @ Error::Threshold { .. }) => return Err(error),
+            Err(error) => {
+                self.state = AggregatorState::Failed;
+                return Err(error);
+            }
+        };
+        let commitments = self
+            .submissions
+            .values()
+            .map(|s| (s.node, s.commitment))
+            .collect();
         let accumulator = EpochAccumulator::build(self.epoch, self.previous_chain, commitments)?;
         let mut attestation = Attestation {
             epoch: self.epoch,
@@ -253,22 +486,9 @@ impl Aggregator {
         };
         attestation.signature = signer.sign(&attestation.signing_bytes());
         self.previous_chain = accumulator.chain;
+        self.releases.clear();
         self.state = AggregatorState::Finalized;
         Ok((attestation, accumulator))
-    }
-
-    pub fn finalize_from_shares(
-        &mut self,
-        recovery: RecoveryShares,
-        signer: &impl AttestationSigner,
-    ) -> Result<(Attestation, EpochAccumulator)> {
-        let threshold = u8::try_from(self.threshold)
-            .map_err(|_| Error::InvalidConfig("threshold exceeds share domain"))?;
-        let (mut survivor_self, mut dropout_pairwise) = recovery.reconstruct(threshold)?;
-        let result = self.finalize(&survivor_self, &dropout_pairwise, signer);
-        survivor_self.values_mut().for_each(Seed::zeroize);
-        dropout_pairwise.values_mut().for_each(Seed::zeroize);
-        result
     }
 }
 
@@ -388,7 +608,12 @@ pub fn verify_attestation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::aggregation::{
+        SecAggNode,
+        test_support::{TestEntropy, test_nodes},
+    };
     use crate::crypto::hash;
+
     struct TestSigner;
     impl AttestationSigner for TestSigner {
         fn sign(&self, m: &[u8]) -> Vec<u8> {
@@ -401,86 +626,279 @@ mod tests {
         }
     }
 
+    struct Epoch1 {
+        nodes: Vec<SecAggNode>,
+        aggregator: Aggregator,
+        roster: SurvivorRoster,
+        submissions: Vec<Submission>,
+    }
+
+    /// Runs rounds 0 to 3 through the aggregator. `lost` submissions never
+    /// arrive, so those nodes become dropouts.
+    fn run_to_roster(count: NodeId, threshold: usize, lost: &[NodeId]) -> Epoch1 {
+        let mut nodes = test_nodes(count, threshold, 1);
+        let mut rng = TestEntropy::new(count as u8);
+        let mut aggregator = Aggregator::new(1, 1, 1..=count, threshold, 1, [0; 32]).unwrap();
+        aggregator.advertise(1).unwrap();
+        for node in nodes.iter_mut() {
+            aggregator
+                .accept_deal(node.deal(1, &mut rng).unwrap())
+                .unwrap();
+        }
+        let participants = aggregator.close_dealing().unwrap();
+        let mut submissions = Vec::new();
+        for node in nodes.iter_mut() {
+            for delivery in aggregator.deliveries_for(node.id()).unwrap() {
+                node.receive_share(&delivery).unwrap();
+            }
+            let submission = node
+                .mask(&participants, &[u32::from(node.id()) * 10])
+                .unwrap();
+            if !lost.contains(&node.id()) {
+                aggregator.submit(submission.clone()).unwrap();
+            }
+            submissions.push(submission);
+        }
+        let signed = aggregator.freeze_roster(&TestSigner).unwrap().clone();
+        signed.verify(&TestSigner).unwrap();
+        Epoch1 {
+            nodes,
+            aggregator,
+            roster: signed.roster,
+            submissions,
+        }
+    }
+
+    fn releases(run: &mut Epoch1) -> Vec<UnmaskRelease> {
+        for node in run.nodes.iter_mut() {
+            if run.roster.survivors.contains(&node.id()) {
+                let echoes = node.echo(&run.roster).unwrap();
+                run.aggregator.relay_echoes(node.id(), &echoes).unwrap();
+            }
+        }
+        let mut out = Vec::new();
+        for node in run.nodes.iter_mut() {
+            if run.roster.survivors.contains(&node.id()) {
+                let echoes = run.aggregator.echoes_for(node.id());
+                out.push(node.release(&run.roster, &echoes).unwrap());
+            }
+        }
+        out
+    }
+
     #[test]
     fn epoch_fails_closed_below_threshold() {
-        let mut a = Aggregator::new(1..=4, 3, 1, [0; 32]).unwrap();
+        let mut a = Aggregator::new(1, 1, 1..=4, 3, 1, [0; 32]).unwrap();
         a.advertise(1).unwrap();
+        assert!(matches!(a.close_dealing(), Err(Error::Threshold { .. })));
+        assert_eq!(a.state, AggregatorState::Failed);
+
+        // Enough deals but too few masked inputs also fails closed.
+        let mut nodes = test_nodes(4, 3, 1);
+        let mut rng = TestEntropy::new(1);
+        let mut a = Aggregator::new(1, 1, 1..=4, 3, 1, [0; 32]).unwrap();
+        a.advertise(1).unwrap();
+        for node in nodes.iter_mut() {
+            a.accept_deal(node.deal(1, &mut rng).unwrap()).unwrap();
+        }
+        let participants = a.close_dealing().unwrap();
+        a.submit(nodes[0].mask(&participants, &[10]).unwrap())
+            .unwrap();
+        a.submit(nodes[1].mask(&participants, &[20]).unwrap())
+            .unwrap();
         assert!(matches!(
             a.freeze_roster(&TestSigner),
-            Err(Error::Threshold { .. })
+            Err(Error::Threshold {
+                got: 2,
+                required: 3
+            })
         ));
         assert_eq!(a.state, AggregatorState::Failed);
     }
 
     #[test]
-    fn dropout_finalization_requires_every_orphaned_pairwise_mask() {
-        let mut a = Aggregator::new(1..=3, 2, 1, [0; 32]).unwrap();
-        a.advertise(1).unwrap();
-        let node = |id, self_seed| crate::aggregation::MaskingNode {
-            id,
-            self_seed: [self_seed; 32],
-            pairwise: BTreeMap::from([(3, [9; 32])]),
-        };
-        a.submit(node(1, 1).mask(1, &[10])).unwrap();
-        a.submit(node(2, 2).mask(1, &[20])).unwrap();
-        let signed = a.freeze_roster(&TestSigner).unwrap().clone();
-        signed.verify(&TestSigner).unwrap();
-        let self_seeds = BTreeMap::from([(1, [1; 32]), (2, [2; 32])]);
+    fn deals_are_bound_to_epoch_roster_and_dealer() {
+        let mut nodes = test_nodes(3, 2, 1);
+        let mut rng = TestEntropy::new(2);
+        let mut a = Aggregator::new(1, 1, 1..=3, 2, 1, [0; 32]).unwrap();
+        a.advertise(2).unwrap();
+        let stale = nodes[0].deal(1, &mut rng).unwrap();
+        assert_eq!(a.accept_deal(stale).unwrap_err(), Error::RosterMismatch);
+        let deal = nodes[0].deal(2, &mut rng).unwrap();
+        let mut short = deal.clone();
+        short.sealed_shares.remove(&3);
+        assert_eq!(a.accept_deal(short).unwrap_err(), Error::RosterMismatch);
+        a.accept_deal(deal.clone()).unwrap();
+        assert_eq!(a.accept_deal(deal).unwrap_err(), Error::DuplicateId);
+        // A different generation is a different context.
+        let mut other = test_nodes(3, 2, 9);
+        let foreign = other[1].deal(2, &mut rng).unwrap();
+        assert_eq!(a.accept_deal(foreign).unwrap_err(), Error::RosterMismatch);
+    }
+
+    #[test]
+    fn dropout_finalization_requires_threshold_releases() {
+        let mut run = run_to_roster(4, 3, &[4]);
+        assert_eq!(run.roster.dropouts(), [4].into());
+        let releases = releases(&mut run);
+        // No release yet: nothing can be reconstructed.
+        assert!(matches!(
+            run.aggregator.finalize(&TestSigner),
+            Err(Error::Threshold {
+                got: 0,
+                required: 3
+            })
+        ));
+        // Two of three required holders: still below threshold, and the
+        // epoch stays open for the third.
+        run.aggregator.accept_release(releases[0].clone()).unwrap();
+        run.aggregator.accept_release(releases[1].clone()).unwrap();
+        assert!(matches!(
+            run.aggregator.finalize(&TestSigner),
+            Err(Error::Threshold {
+                got: 2,
+                required: 3
+            })
+        ));
+        assert_eq!(run.aggregator.state, AggregatorState::Unmasking);
+        run.aggregator.accept_release(releases[2].clone()).unwrap();
+        let (attestation, _) = run.aggregator.finalize(&TestSigner).unwrap();
+        assert_eq!(attestation.aggregate, vec![60]);
+        assert_eq!(attestation.survivor_bitmap, 0b0111);
+        assert_eq!(run.aggregator.state, AggregatorState::Finalized);
+    }
+
+    #[test]
+    fn forged_share_is_rejected_attributed_and_survivable() {
+        let mut run = run_to_roster(5, 3, &[5]);
+        let mut releases = releases(&mut run);
+        // Node 2 forges its share of the dropout's recovery seed.
+        releases[1].recovery_shares.get_mut(&5).unwrap().value[7] ^= 0x40;
+        // Node 3 forges its share of node 1's self-mask seed.
+        releases[2].self_mask_shares.get_mut(&1).unwrap().value[0] ^= 1;
+        run.aggregator.accept_release(releases[0].clone()).unwrap();
         assert_eq!(
-            a.finalize(&self_seeds, &BTreeMap::new(), &TestSigner)
+            run.aggregator
+                .accept_release(releases[1].clone())
                 .unwrap_err(),
+            Error::InvalidShare
+        );
+        assert_eq!(
+            run.aggregator
+                .accept_release(releases[2].clone())
+                .unwrap_err(),
+            Error::InvalidShare
+        );
+        assert_eq!(
+            run.aggregator.share_faults(),
+            [
+                ShareFault {
+                    holder: 2,
+                    dealer: 5,
+                    kind: SecretKind::Recovery
+                },
+                ShareFault {
+                    holder: 3,
+                    dealer: 1,
+                    kind: SecretKind::SelfMask
+                }
+            ]
+        );
+        // Two forgers out of four survivors leave two honest holders, which
+        // is below the threshold of three: the epoch cannot complete.
+        run.aggregator.accept_release(releases[3].clone()).unwrap();
+        assert!(matches!(
+            run.aggregator.finalize(&TestSigner),
+            Err(Error::Threshold {
+                got: 2,
+                required: 3
+            })
+        ));
+
+        // With a single forger the honest majority still completes, and the
+        // aggregate is exact.
+        let mut run = run_to_roster(5, 3, &[5]);
+        let mut releases = self::releases(&mut run);
+        releases[1].recovery_shares.get_mut(&5).unwrap().value[7] ^= 0x40;
+        for (index, release) in releases.into_iter().enumerate() {
+            let outcome = run.aggregator.accept_release(release);
+            assert_eq!(outcome.is_err(), index == 1);
+        }
+        let (attestation, _) = run.aggregator.finalize(&TestSigner).unwrap();
+        assert_eq!(attestation.aggregate, vec![100]);
+    }
+
+    #[test]
+    fn release_for_the_wrong_roster_or_secret_is_refused() {
+        let mut run = run_to_roster(4, 3, &[4]);
+        let releases = releases(&mut run);
+        // A share of a dropout's self-mask seed must never be accepted: with
+        // its recovery seed it would unmask the dropout's withheld input.
+        let mut both = releases[0].clone();
+        let share = both.recovery_shares[&4].clone();
+        both.self_mask_shares.insert(4, share);
+        assert_eq!(
+            run.aggregator.accept_release(both).unwrap_err(),
             Error::RosterMismatch
+        );
+        let mut wrong_digest = releases[0].clone();
+        wrong_digest.roster_digest[0] ^= 1;
+        assert_eq!(
+            run.aggregator.accept_release(wrong_digest).unwrap_err(),
+            Error::RosterMismatch
+        );
+        let mut impostor = releases[0].clone();
+        impostor.holder = 4;
+        assert_eq!(
+            run.aggregator.accept_release(impostor).unwrap_err(),
+            Error::RosterMismatch
+        );
+        // A survivor relabelling another holder's share as its own is caught
+        // by the abscissa check.
+        let mut relabelled = releases[0].clone();
+        relabelled.holder = 2;
+        assert_eq!(
+            run.aggregator.accept_release(relabelled).unwrap_err(),
+            Error::InvalidShare
+        );
+        run.aggregator.accept_release(releases[0].clone()).unwrap();
+        assert_eq!(
+            run.aggregator
+                .accept_release(releases[0].clone())
+                .unwrap_err(),
+            Error::DuplicateId
         );
     }
 
     #[test]
-    fn threshold_shares_finalize_and_gateway_rejects_replay() {
-        use crate::{
-            aggregation::{MaskingNode, RecoveryShares},
-            shamir::split,
-        };
+    fn echo_relay_accepts_only_survivor_to_survivor_tags() {
+        let mut run = run_to_roster(4, 3, &[4]);
+        let echoes = run.nodes[0].echo(&run.roster).unwrap();
+        assert_eq!(
+            run.aggregator.relay_echoes(2, &echoes).unwrap_err(),
+            Error::RosterMismatch
+        );
+        assert_eq!(
+            run.aggregator.relay_echoes(4, &[]).unwrap_err(),
+            Error::RosterMismatch
+        );
+        run.aggregator.relay_echoes(1, &echoes).unwrap();
+        assert_eq!(run.aggregator.echoes_for(2).len(), 1);
+        assert!(run.aggregator.echoes_for(4).is_empty());
+    }
 
-        let mut nodes: Vec<_> = (1..=3)
-            .map(|id| MaskingNode {
-                id,
-                self_seed: [id as u8; 32],
-                pairwise: BTreeMap::new(),
-            })
-            .collect();
-        for (left, right, value) in [(1, 2, 12), (1, 3, 13), (2, 3, 23)] {
-            nodes[left - 1].pairwise.insert(right as u16, [value; 32]);
-            nodes[right - 1].pairwise.insert(left as u16, [value; 32]);
-        }
-        let mut aggregator = Aggregator::new(1..=3, 2, 1, [0; 32]).unwrap();
-        aggregator.advertise(1).unwrap();
-        let submissions: Vec<_> = nodes
-            .iter()
-            .zip([10, 20, 30])
-            .map(|(node, reading)| node.mask(1, &[reading]))
-            .collect();
-        for submission in &submissions {
-            aggregator.submit(submission.clone()).unwrap();
-        }
-        aggregator.freeze_roster(&TestSigner).unwrap();
-        let survivor_self = nodes
-            .iter()
-            .map(|node| {
-                let shares = split(&node.self_seed, 2, 3, &[node.id as u8; 32]).unwrap();
-                (node.id, vec![shares[0].clone(), shares[2].clone()])
-            })
-            .collect();
-        let (attestation, accumulator) = aggregator
-            .finalize_from_shares(
-                RecoveryShares {
-                    survivor_self,
-                    dropout_pairwise: BTreeMap::new(),
-                },
-                &TestSigner,
-            )
-            .unwrap();
+    #[test]
+    fn verified_shares_finalize_and_gateway_rejects_replay() {
+        let mut run = run_to_roster(3, 2, &[]);
+        let releases = releases(&mut run);
+        // Any two of the three holders suffice.
+        run.aggregator.accept_release(releases[0].clone()).unwrap();
+        run.aggregator.accept_release(releases[2].clone()).unwrap();
+        let (attestation, accumulator) = run.aggregator.finalize(&TestSigner).unwrap();
         assert_eq!(attestation.aggregate, vec![60]);
         let mut gateway = GatewayPolicy::new(1..=3, 2, 1, 0, [0; 32]).unwrap();
-        let witnesses: Vec<_> = submissions
+        let witnesses: Vec<_> = run
+            .submissions
             .iter()
             .map(|submission| {
                 accumulator
@@ -495,5 +913,8 @@ mod tests {
             gateway.verify_and_advance(&attestation, &TestSigner),
             Err(Error::Replay)
         );
+        // The aggregator cannot reopen a finalized epoch.
+        assert_eq!(run.aggregator.advertise(1).unwrap_err(), Error::Replay);
+        run.aggregator.advertise(2).unwrap();
     }
 }

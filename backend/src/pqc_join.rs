@@ -54,7 +54,7 @@ pub fn issue_ml_dsa_certificate(
     certificate
 }
 
-fn verifier_from_certificate(
+pub(crate) fn verifier_from_certificate(
     certificate: &DeviceCertificate,
 ) -> Result<Box<dyn AttestationVerifier>> {
     // Try ML-DSA-65 first (PA/gateway), fall back to ML-DSA-44 (sensor).

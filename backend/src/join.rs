@@ -39,24 +39,25 @@ impl TryFrom<u8> for DeviceRole {
     }
 }
 
-fn push_len16(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
+pub(crate) fn push_len16(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
     let len = u16::try_from(bytes.len()).map_err(|_| Error::InvalidFrame)?;
     out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(bytes);
     Ok(())
 }
 
-struct Cursor<'a> {
+/// Bounds-checked reader shared by every wire decoder in this crate.
+pub(crate) struct Cursor<'a> {
     input: &'a [u8],
     offset: usize,
 }
 
 impl<'a> Cursor<'a> {
-    fn new(input: &'a [u8]) -> Self {
+    pub(crate) fn new(input: &'a [u8]) -> Self {
         Self { input, offset: 0 }
     }
 
-    fn take(&mut self, len: usize) -> Result<&'a [u8]> {
+    pub(crate) fn take(&mut self, len: usize) -> Result<&'a [u8]> {
         let end = self.offset.checked_add(len).ok_or(Error::InvalidFrame)?;
         let bytes = self
             .input
@@ -66,24 +67,32 @@ impl<'a> Cursor<'a> {
         Ok(bytes)
     }
 
-    fn u8(&mut self) -> Result<u8> {
+    pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        self.take(N)?.try_into().map_err(|_| Error::InvalidFrame)
+    }
+
+    pub(crate) fn u8(&mut self) -> Result<u8> {
         Ok(self.take(1)?[0])
     }
 
-    fn u16(&mut self) -> Result<u16> {
-        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    pub(crate) fn u16(&mut self) -> Result<u16> {
+        Ok(u16::from_le_bytes(self.array()?))
     }
 
-    fn u32(&mut self) -> Result<u32> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    pub(crate) fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.array()?))
     }
 
-    fn len16(&mut self) -> Result<Vec<u8>> {
+    pub(crate) fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.array()?))
+    }
+
+    pub(crate) fn len16(&mut self) -> Result<Vec<u8>> {
         let len = usize::from(self.u16()?);
         Ok(self.take(len)?.to_vec())
     }
 
-    fn finish(self) -> Result<()> {
+    pub(crate) fn finish(self) -> Result<()> {
         if self.offset == self.input.len() {
             Ok(())
         } else {
