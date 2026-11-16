@@ -14,15 +14,19 @@ epoch. `t = floor(2n/3) + 1`; `c` is the collusion bound.
 
 | n | t | c | setup sent | setup received | deal | shares received | echo | release | sent per epoch |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 5 | 4 | 2 | 6,795 | 6,604 | 863 | 624 | 80 | 220 | 1,163 |
-| 8 | 6 | 3 | 8,193 | 11,795 | 1,403 | 1,092 | 140 | 325 | 1,868 |
-| 16 | 11 | 5 | 11,589 | 26,635 | 2,843 | 2,340 | 300 | 605 | 3,748 |
-| 32 | 22 | 11 | 18,153 | 60,667 | 5,723 | 4,836 | 620 | 1,165 | 7,508 |
-| 64 | 43 | 21 | 31,167 | 146,139 | 11,483 | 9,828 | 1,260 | 2,285 | 15,028 |
+| 5 | 4 | 2 | 6,795 | 19,602 | 863 | 624 | 80 | 220 | 1,163 |
+| 8 | 6 | 3 | 8,193 | 34,541 | 1,403 | 1,092 | 140 | 325 | 1,868 |
+| 16 | 11 | 5 | 11,589 | 75,377 | 2,843 | 2,340 | 300 | 605 | 3,748 |
+| 32 | 22 | 11 | 18,153 | 161,401 | 5,723 | 4,836 | 620 | 1,165 | 7,508 |
+| 64 | 43 | 21 | 31,167 | 350,857 | 11,483 | 9,828 | 1,260 | 2,285 | 15,028 |
 
 Setup figures are means over the roster: the lowest-numbered sensor sends
-`n - 1` ciphertexts and the highest receives `n - 1`. They exclude the peer
-certificates, which a deployment must also distribute or provision.
+`n - 1` ciphertexts and the highest receives `n - 1`. Received bytes count
+every other sensor's signed key advertisement, one signed ciphertext
+delivery per pair and the confirmations. More than half of what a sensor
+receives is the advertisements, each carrying a 2,420-byte ML-DSA-44
+signature. The figures exclude the peer certificates, 4,636 bytes each,
+which a deployment must also distribute or provision.
 
 Readings are 16 bytes per sensor per epoch at `d = 4`. At `n = 32` the
 aggregation overhead is therefore about 470 times the payload. The deal

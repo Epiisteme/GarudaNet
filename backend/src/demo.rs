@@ -43,7 +43,8 @@ pub struct SensorDemoReport {
     pub pairwise_roots: usize,
     /// Bytes the sensors transmitted to establish those roots.
     pub mask_key_uplink_bytes: usize,
-    /// Bytes the gateway relayed to the sensors during establishment.
+    /// Bytes the gateway relayed to the sensors during establishment:
+    /// every advertisement to every other sensor, deliveries, confirmations.
     pub mask_key_relay_bytes: usize,
     /// Size of one sensor's per-epoch share deal.
     pub share_deal_bytes: usize,
@@ -515,7 +516,7 @@ pub fn run_gateway_demo_with_readings(node_readings: Vec<Reading>) -> Result<Sen
         rekey_generation: node_link_states[0].generation(),
         pairwise_roots,
         mask_key_uplink_bytes: mask_key_bytes.uplink(),
-        mask_key_relay_bytes: mask_key_bytes.deliveries,
+        mask_key_relay_bytes: mask_key_bytes.downlink(participant_count),
         share_deal_bytes: first.share_deal_bytes,
         unmask_release_bytes: first.unmask_release_bytes,
         collusion_bound: collusion_bound(participant_count, threshold),
@@ -569,7 +570,7 @@ mod tests {
         assert_eq!(report.share_deal_bytes, ShareDeal::encoded_len(5));
         assert_eq!(report.unmask_release_bytes, UnmaskRelease::encoded_len(5));
         assert!(report.mask_key_uplink_bytes > 5 * 3_229);
-        assert!(report.mask_key_relay_bytes > 10 * 768);
+        assert!(report.mask_key_relay_bytes > 5 * 4 * 3_229 + 10 * 768);
         // Sensor 5 ([23, 57]) drops in the second epoch and returns in the third.
         assert_eq!(report.dropout_epoch_aggregate, Some(vec![91, 215]));
         assert_eq!(report.rejoined_epoch_aggregate, Some(vec![114, 272]));

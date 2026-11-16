@@ -160,7 +160,7 @@ impl Journal {
             let tag: Digest = bytes[body_end..record_end].try_into().unwrap();
             let expected =
                 auth.authenticate(b"GarudaNet/journal/v2", &[&bytes[start..body_end]])?;
-            if tag != expected {
+            if !crate::crypto::ct_eq(&tag, &expected) {
                 return Err(Error::Integrity);
             }
             let record = Record {
@@ -233,7 +233,7 @@ impl BootRecoveryProof {
 
     pub fn verify<A: StateAuthenticator>(&self, auth: &A) -> Result<()> {
         let expected = auth.authenticate(b"GarudaNet/boot-proof/v1", &[&self.signing_bytes()])?;
-        if self.volatile_keys_erased && expected == self.tag {
+        if self.volatile_keys_erased && crate::crypto::ct_eq(&expected, &self.tag) {
             Ok(())
         } else {
             Err(Error::Integrity)
@@ -292,7 +292,7 @@ impl AtomicStateStore {
         }
         let tag_start = bytes.len() - 32;
         let expected = auth.authenticate(b"GarudaNet/state-slot/v2", &[&bytes[..tag_start]])?;
-        if bytes[tag_start..] != expected {
+        if !crate::crypto::ct_eq(&bytes[tag_start..], &expected) {
             return Err(Error::Integrity);
         }
         Ok(Some(DurableState {

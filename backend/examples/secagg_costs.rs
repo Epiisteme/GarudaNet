@@ -67,7 +67,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             threshold,
             collusion_bound(members, threshold),
             bytes.uplink() / members,
-            bytes.deliveries / members,
+            bytes.downlink(members) / members,
             setup_ms,
             deal,
             delivery,

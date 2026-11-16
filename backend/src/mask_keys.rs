@@ -645,6 +645,13 @@ impl MaskKeySetupBytes {
     pub fn uplink(&self) -> usize {
         self.adverts + self.bundles + self.confirmations
     }
+
+    /// Bytes the relay forwards to a roster of `members` sensors: every
+    /// advertisement to every other sensor, one delivery per pair, and one
+    /// confirmation per pair.
+    pub fn downlink(&self, members: usize) -> usize {
+        self.adverts * members.saturating_sub(1) + self.deliveries + self.confirmations
+    }
 }
 
 /// Runs a complete establishment for every sensor in `directory`, with all
@@ -795,6 +802,10 @@ mod tests {
         assert_eq!(bytes.confirmations, 6 * MaskKeyConfirm::ENCODED_BYTES);
         assert_eq!(bytes.bundles, 3 * (2 + 5 + 1 + 2 + 2_420) + 6 * (2 + 768));
         assert!(bytes.uplink() > 0 && bytes.deliveries > bytes.bundles);
+        assert_eq!(
+            bytes.downlink(4),
+            3 * bytes.adverts + bytes.deliveries + bytes.confirmations
+        );
     }
 
     fn own_root(roots: &PairwiseRoots, peer: NodeId) -> &Seed {
