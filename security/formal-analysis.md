@@ -72,13 +72,14 @@ in two parts.
 - `security/secagg-privacy.md` defines the game `SumPriv`, states the
   theorem (an aggregator colluding with `c` sensors learns only the sum of
   the honest survivors' readings when `2t > n + c`), and proves it by a
-  sequence of games under IND-CCA2 for ML-KEM-512, EUF-CMA for ML-DSA, and
-  PRF, AEAD and random-oracle assumptions for Ascon. The proof is written,
-  not machine checked.
+  sequence of games under IND-CCA2 for ML-KEM-512, EUF-CMA for ML-DSA, AEAD
+  security and a random-oracle idealisation of Ascon. The proof is written,
+  not machine checked, and was corrected after one independent review.
 - `security/tla/GarudaNetSecAgg.tla` model checks the combinatorial lemmas
-  the proof depends on: all honest releases in an epoch refer to one roster,
-  the adversary never holds both secrets of one honest sensor, and no honest
-  input has every mask removed. The adversary is unconstrained in which
+  the proof depends on, in part: all honest releases in an epoch refer to one
+  roster, the adversary never holds both secrets of one honest sensor, and no
+  single honest input has every mask removed. The step that limits the
+  adversary to one sum is not represented in the model. The adversary is unconstrained in which
   participant set and roster it shows each sensor. TLC checks these for
   rosters of three to six sensors and refutes six mutants, each of which
   removes one rule or violates the bound. One mutant, the protocol without

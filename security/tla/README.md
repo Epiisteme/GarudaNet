@@ -105,8 +105,11 @@ has that status is intentionally abstracted.
 
 `GarudaNetSecAgg.tla` is a separate, small model of rounds 2 to 4 of the
 aggregation epoch in `backend/src/aggregation.rs`. It checks the counting
-argument behind input privacy, which `security/secagg-privacy.md` proves on
-paper as Lemmas 1 to 3.
+argument behind input privacy. `UniqueRoster` is Lemma 1 of
+`security/secagg-privacy.md`, `NeverBoth` is the second half of Lemma 2, and
+`NoExposure` is a consequence of Lemma 3 that is weaker than the lemma: the
+model has no notion of a sum of several inputs, so the connectivity step of
+the proof is not checked here.
 
 The adversary is the transition relation. It chooses the participant set
 each honest sensor masks against and the roster each honest sensor is shown,

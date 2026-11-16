@@ -1,10 +1,12 @@
 # Secure aggregation: privacy definition and proof
 
 Status of this document: a security definition, a theorem and a proof by
-hybrid argument for the aggregation layer in `backend/src/aggregation.rs` and
-`backend/src/mask_keys.rs`. The combinatorial core of the proof is also model
-checked (`security/tla/GarudaNetSecAgg.tla`). The cryptographic reductions are
-written, not machine checked, and have not been externally reviewed. Section 9
+game hopping for the aggregation layer in `backend/src/aggregation.rs` and
+`backend/src/mask_keys.rs`. Parts of the combinatorial core are also model
+checked (`security/tla/GarudaNetSecAgg.tla`). The cryptographic reduction is
+written, not machine checked. An independent adversarial review found no
+attack on the lemmas and several errors in the first draft of the reduction;
+this is the corrected version. It has had no other external review. Section 9
 lists what is not covered.
 
 ## 1. What is claimed
@@ -74,51 +76,66 @@ different participant sets and different rosters, and declare any sensor a
 dropout while holding that sensor's masked input. The provisioning authority
 is trusted and its key is not compromised.
 
+The roster, the threshold and the corrupt set are fixed before key
+establishment, and every honest sensor is configured with the same roster and
+threshold.
+
 | # | Assumption | Used for |
 | --- | --- | --- |
-| A1 | ML-KEM-512 is IND-CCA2 secure. | Secrecy of `r_ij` between honest sensors. One generation key decapsulates several ciphertexts. |
+| A1 | ML-KEM-512 is IND-CCA2 secure. | Secrecy of `r_ij` between honest sensors. One generation key decapsulates several ciphertexts, including one resubmitted by a corrupt sender. |
 | A2 | ML-DSA-44 and ML-DSA-65 are EUF-CMA secure. | Authenticity of advertised keys and of ciphertext digests. |
-| A3 | Ascon-XOF128 with a secret 32-byte key prefix is a PRF; `G` is a PRG on uniform seeds. | Independence of per-epoch keys from the roots and from each other; pseudorandom masks and pads. |
+| A3 | Ascon-XOF128 and Ascon-Hash256 are independent random oracles. | Every key derivation, mask expansion, recovery pad, commitment, digest and echo tag. The two functions share one permutation, so independence is an idealisation. |
 | A4 | Ascon-AEAD128 is IND-CPA and INT-CTXT secure. | Confidentiality and integrity of sealed shares. |
-| A5 | Ascon-Hash256 is modelled as a random oracle for commitments, and its 128-bit truncated keyed form is an unforgeable MAC. | Hiding of share and secret commitments; unforgeability of echo tags. |
-| A6 | Honest sensors have sound entropy and keep `last_epoch` monotonic across resets. | Freshness of `a_i`, `b_i` and of polynomial coefficients; one-time use of masks. |
+| A5 | Honest sensors have sound entropy and keep `last_epoch` monotonic across resets. | Freshness of `a_i`, `b_i` and of polynomial coefficients; one-time use of masks. |
+
+Oracle inputs are distinct by construction and not by length framing in every
+case. `kdf` and `mac` frame their label. `pair_mask_seed` (`epoch_seed`),
+`expand_mask` and `derive_key` do not; their inputs begin with a 32-byte
+secret or a fixed label and end with fixed-length fields, and the labels
+differ within their first bytes. Self-mask and pairwise mask streams share
+the form `seed || "pm" || epoch` and are separated only by their seeds.
 
 ## 4. Definition
 
 **Game `SumPriv`.** The challenger runs the setup for all honest sensors with
 `A` controlling delivery, then picks a bit `beta`. In each epoch `A` chooses,
-for every honest sensor `v`, two readings `x_v^0` and `x_v^1`. Honest sensors
-run the epoch on `x_v^beta`. `A` schedules every message and supplies every
-value an honest sensor receives. At the end `A` outputs `beta'`.
+for every honest sensor `v`, two readings `x_v^0` and `x_v^1`. An honest
+sensor that masks in that epoch masks `x_v^beta`. `A` schedules every message
+and supplies every value an honest sensor receives. At the end `A` outputs a
+guess.
 
-For an epoch `e`, let `R_e = (P_e, S_e)` be the roster for which some honest
-sensor released shares in `e`, if any (Lemma 1 shows it is unique), and let
+The challenger then inspects each epoch. If honest sensors released shares
+for two different rosters, `A` wins. Otherwise let `R_e = (P_e, S_e)` be the
+roster honest sensors released for, if any, and let
 
 ```text
-L_e = (U \ C) intersect S_e    if at least t - c honest sensors released for R_e,
-L_e = empty set                otherwise.
+L_e = honest sensors in S_e that masked in e    if c + (honest sensors that released for R_e) >= t,
+L_e = empty set                                 otherwise.
 ```
 
-`A` is admissible if `sum_{v in L_e} x_v^0 = sum_{v in L_e} x_v^1` for every
-epoch `e`. The protocol is sum-private if every efficient admissible `A` wins
-with probability at most `1/2` plus a negligible amount.
+If `sum_{v in L_e} x_v^0 != sum_{v in L_e} x_v^1` in some epoch, the
+challenger replaces the guess by a uniformly random bit. `A` wins if the
+resulting bit equals `beta`. The protocol is sum-private if every efficient
+`A` wins with probability at most `1/2` plus a negligible amount.
 
 The definition lets `A` pick the readings of honest sensors outside `L_e`
 freely and differently in the two worlds. It therefore covers a sensor that
 `A` falsely declares a dropout while holding its masked input, and a sensor
-that drops in one epoch and returns in the next.
+that drops in one epoch and returns in the next. It does not constrain how
+`L_e` varies from epoch to epoch; see Section 7.
 
 ## 5. Structural lemmas
 
 Fix an epoch and write `Hn = U \ C`. An honest sensor that masked did so
 against one set `M_v` with `v in M_v` and `|M_v| >= t`.
 
-**Lemma 1 (one roster).** If `2t > n + c`, all honest sensors that release
-shares in the epoch release for the same roster.
+**Lemma 1 (one roster).** If `2t > n + c` and no echo tag of an honest sensor
+is forged, all honest sensors that release shares in the epoch release for
+the same roster.
 
 *Proof.* An honest sensor releases for `R` only after it has echoed `R` and
-verified echo tags for `R` from `t - 1` other members of `S`. A tag from an
-honest sensor cannot be forged (A5), so at least `t - c` honest sensors,
+verified echo tags over the digest of `R` from `t - 1` other members of `S`.
+Without a forgery, at least `t - c` honest sensors,
 counting the releasing one, echoed `R`. An honest sensor echoes one roster
 per epoch. Two released rosters would need two disjoint sets of `t - c`
 honest sensors, so `2(t - c) <= n - c`, which contradicts `2t > n + c`. ∎
@@ -153,10 +170,11 @@ derived only from `r_uv`, which stays between two honest sensors, or from a
 hint and `a_u` or `a_v`. Both `u` and `v` are in `S`, so by Lemma 2 neither
 recovery seed is reconstructed. ∎
 
-**Corollary (connectivity).** In the graph on `L = Hn intersect S` with an
-edge `{u, v}` whenever `k_uv` is hidden and appears in both `y_u` and `y_v`,
-the vertices in `E` form a clique and every other vertex is adjacent to `E`.
-The graph is connected.
+**Corollary (connectivity).** On `L` (honest survivors that masked), take
+the graph with an edge `{u, v}` whenever `u in M_v`, `v in M_u` and `A` holds
+fewer than `t` shares of `a_u` and of `a_v`. Every member of `E` is adjacent
+to every other, and by Lemma 3 every other member of `L` is adjacent to a
+member of `E`. The graph is connected.
 
 **Why the echo quorum is necessary.** Without it Lemma 1 fails, and with it
 Lemma 3. With `n = 5`, `t = 3`, `c = 0`, an aggregator can give sensors 1 and
@@ -172,63 +190,76 @@ implementation, where no sensor gathers a quorum.
 
 ## 6. Theorem and proof
 
-**Theorem.** Under A1 to A6, if `2t > n + c` and `n - c >= 2`, the protocol
-is sum-private. The advantage of `A` is bounded by the sum of its advantages
-against A1 to A5 over all honest pairs and epochs, plus `q / 2^128` for `q`
-echo-tag forgery attempts.
+**Theorem.** Under A1 to A5, if `2t > n + c` and `n - c >= 2`, the protocol
+is sum-private in the random-oracle model. The result is asymptotic. The
+advantage of `A` is bounded by its advantages against A1, A2 and A4 summed
+over honest pairs and epochs, plus `2^-128` per attempted echo-tag forgery
+and `2^-256` per oracle query. No claim is made that this bound is tight.
 
-*Proof.* A sequence of games, each indistinguishable from the previous one.
+*Proof.* A sequence of games.
 
 - **G0.** The game `SumPriv`.
-- **G1.** Abort if an honest sensor accepts an advertised key or a ciphertext
-  digest list that the claimed honest sender did not sign. By A2 this happens
-  with negligible probability. After G1, for every honest pair the ciphertext
-  that `j` decapsulates is the one `i` produced for `ek_j`.
-- **G2.** Replace every root `r_ij` between honest sensors by an independent
-  uniform string. By A1 the shared secret is indistinguishable from uniform
-  given the public key and ciphertext, including under the other
-  decapsulations `j` performs, and `r_ij` is derived from it by `F`.
-- **G3.** Replace every output of `F` keyed by an honest root, by an
-  unreconstructed `a_v`, or expanded by `G` from a seed that stays hidden, by
-  independent uniform strings. By A3. Inputs never repeat: labels separate
-  the uses, the direction and the epoch are part of the input, and by A6 an
-  honest sensor uses each epoch once. From here on, the keys and seeds of one
-  epoch are independent of those of every other epoch.
-- **G4.** Abort if an honest sensor counts an echo tag attributed to an
-  honest sensor that did not echo that roster, or opens a sealed share that
-  the honest dealer did not produce. By A5 and A4. Lemmas 1 to 3 now hold in
-  every run.
-- **G5.** Replace the plaintext of every sealed share pair between honest
-  sensors by zeros. By A4. Honest holders still release the true shares when
-  the protocol tells them to.
-- **G6.** For every honest dealer and each of its two secrets, if the secret
-  is not reconstructed (Lemma 2), replace the secret by an independent
-  uniform string in every value `A` sees. `A` holds at most `c < t` shares,
-  which are independent of the secret by Shamir's theorem, and commitments,
-  which are random-oracle outputs on inputs that retain at least 256 bits of
-  entropy given those shares (A5). The hint for an honest peer `u` is
-  `k_vu XOR pad`; when `a_v` is not reconstructed the pad is a fresh uniform
-  string by G3, so the hint is uniform and independent of `k_vu`.
-- **G7.** For every honest `v` whose `b_v` is not reconstructed, replace
-  `y_v` by a uniform vector. `G(b_v)` is uniform by G3 and G6 and appears
-  nowhere else. This covers every honest sensor outside `L_e`, whatever
-  reading `A` chose for it in either world.
-- **G8.** For the honest sensors in `L_e`, `A` knows `G(b_v)` and every mask
-  shared with a corrupt sensor or with a dropout. What remains is
-  `z_v = x_v + sum_u (+/-) m_uv`, where the `m_uv` are, by G3, independent
-  uniform vectors, one per hidden pairwise seed. A mask that appears in only
-  one of `y_u`, `y_v` makes that `z` uniform and independent of everything
-  else. The masks that appear in both cancel in the sum and, by the
-  corollary, form a connected graph on `L_e`. For a connected graph the
-  vector `(z_v)` is uniform on the set of vectors with
-  `sum_v z_v = sum_v x_v`: the standard pairwise-masking lemma (Bonawitz et
-  al., CCS 2017, Lemma 6.1). Replace `(z_v)` by a uniform vector subject to
-  that sum.
+- **G1, signatures.** Abort if an honest sensor accepts an advertised key or
+  a ciphertext digest list that the claimed honest sender did not sign (A2).
+  Afterwards every ciphertext an honest sensor decapsulates in the name of an
+  honest sender is one that sender produced for its key. A corrupt sender may
+  still resubmit such a ciphertext in its own name; the recipient then
+  derives a root for the corrupt pair from the same shared secret under a
+  different transcript and publishes a confirmation tag derived from it.
+- **G2, encapsulation.** For every ciphertext an honest sensor produced for
+  an honest sensor's key, replace the shared secret `K` by an independent
+  uniform string in all of its uses (A1). The reduction answers the other
+  decapsulations with its oracle and a resubmitted challenge ciphertext with
+  the challenge key.
+- **G3, derivations.** `K` occurs only as an oracle input and is uniform, so
+  `A` queries the oracle on it with probability at most `2^-256` per query.
+  Otherwise the roots derived from `K` under distinct transcripts are uniform
+  and independent. Each honest root in turn occurs only as an oracle input,
+  so the epoch pairwise seeds, share-wrap keys, echo keys and confirmation
+  keys of honest pairs are uniform and independent of each other, of the
+  published confirmation tags, and across epochs.
+- **G4, forgeries.** Abort if an honest sensor counts an echo tag attributed
+  to an honest sensor that did not echo a roster with that digest, if two
+  rosters have the same digest, or if an honest sensor opens a sealed share
+  its honest dealer did not produce (A3, A4). Lemmas 1 to 3 now hold in every
+  run and the first winning condition never occurs.
+- **G5, sealed shares.** Replace the plaintext of every sealed share pair
+  between honest sensors by zeros (A4; each key is uniform and used once).
+  Honest holders still release the true shares when the protocol says so.
+- **G6, no oracle query on a hidden seed.** Call `b_v` or `a_v` *open* once
+  `A` holds `t` shares of it, and `k_uv` open once `a_u` or `a_v` is. Abort
+  if `A` queries an oracle on `b_v`, `a_v`, `k_uv` or a share value it does
+  not hold before that value is open. Until the first such query the view is
+  independent of every seed that is not open: fewer than `t` shares are
+  independent of the secret; commitments are oracle outputs on unqueried
+  inputs; a hint is `k_uv` XOR an oracle output keyed by `a_u`, uniform while
+  `a_u` is not open; sealed shares encrypt zeros; masked inputs contain the
+  seeds only through oracle outputs. A seed has 256 bits of entropy, so the
+  query succeeds with probability at most `2^-256`. If `a_v` is opened while
+  `a_u` is not, `A` learns `k_uv` and one pad of `a_u`, a single oracle
+  output. At the end every mask stream and pad under a seed that is not open
+  is uniform and independent of the rest of the view, except that the stream
+  of `k_uv` enters `y_u` and `y_v` with opposite signs when each masked
+  against the other. This hop is information-theoretic given the oracle and
+  involves no reduction, so it does not matter that `A` chooses the roster,
+  and with it the seeds to be opened, after seeing the deals and inputs.
+- **G7.** For every honest `v` that masked and whose `b_v` is not open at the
+  end, replace `y_v` by a uniform vector. This covers every honest sensor
+  that masked and is outside `L_e`.
+- **G8.** For `v in L_e`, what remains after removing known masks is
+  `z_v = x_v + sum_u (+/-) m_uv` over peers `u in M_v` with `k_uv` not open,
+  with the `m_uv` independent and uniform. A mask is two-sided if it enters
+  both `z_u` and `z_v` with `u, v in L_e`, and one-sided otherwise. The
+  two-sided masks cancel in the sum and form a connected graph on `L_e`. With
+  no one-sided mask, `(z_v)` is uniform on the vectors with
+  `sum_v z_v = sum_v x_v` (Bonawitz et al., CCS 2017, Lemma 6.1). With one,
+  that `z` is uniform and independent, and connectivity makes the whole
+  vector uniform with no constraint. Either way the view depends on the
+  honest readings at most through `sum_{v in L_e} x_v` in each epoch.
 
-In G8 the view of `A` depends on the honest readings only through
-`sum_{v in L_e} x_v` for each epoch. Admissibility makes these sums equal in
-the two worlds, so `beta` is information-theoretically hidden and `A` wins
-with probability exactly `1/2`. ∎
+In G8, if those sums are equal in both worlds the view is independent of
+`beta`; if they differ in some epoch the challenger discards the guess. `A`
+wins with probability exactly `1/2`. ∎
 
 ## 7. Consequences
 
@@ -243,9 +274,11 @@ demonstrates this with a control that would fail if seeds were reused.
 the roster with `v` as a dropout, `v` is outside `L_e`. Lemma 2 gives `A` at
 most `c` shares of `b_v`, and G7 replaces `y_v` by a uniform vector.
 
-**What the adversary chooses.** `A` decides which honest sensors are in
-`L_e`. It always has at least `t - c >= 2` members when it is not empty, so
-the revealed sum never has a single honest term.
+**What the adversary chooses, and what that leaks.** Each epoch reveals at
+most one sum over at least `t - c >= 2` honest readings. `A` chooses that set
+anew in every epoch, so the difference between the sums of two epochs can
+isolate a sensor whose reading changes slowly. The definition does not
+exclude this and no masking scheme can.
 
 ## 8. Integrity provided by this layer
 
@@ -275,17 +308,28 @@ binds it to what it released, not to the truth.
 ## 9. Limits of this result
 
 - **Not machine checked.** Sections 5 and 6 are a written argument. TLC
-  checks Lemmas 1 to 3 as the invariants `UniqueRoster`, `NeverBoth` and
-  `NoExposure` on six profiles of three to six sensors with up to two
-  colluding, five of them exactly on the bound, and refutes six mutants
-  (`security/tla/README.md`). That is exhaustive for those sizes only.
-- **No external review.** Treat the theorem as a claim to be refereed.
+  checks Lemma 1 (`UniqueRoster`) and the never-both part of Lemma 2
+  (`NeverBoth`) on six profiles of three to six sensors, and refutes six
+  mutants. `NoExposure` checks that no single honest input is fully
+  unmasked, which follows from Lemma 3 and is weaker than it and than the
+  corollary: the model has no notion of a sum of several inputs or of a
+  one-sided mask, so the connectivity step is checked by no tool. The model
+  covers one epoch.
+- **One review.** An independent adversarial read found errors in the first
+  draft of the reduction (hops conditioned on events the adversary decides
+  later, a circular hop order, an ill-defined admissibility condition) and
+  none in the lemmas. Treat the corrected theorem as a claim to be refereed.
+- **Configuration is assumed authentic.** `SecAggNode` takes the threshold as
+  a constructor argument and the roster from the verified certificate
+  directory. Neither is bound into the key-establishment transcript. The
+  sensor state machine does not itself verify the aggregator's signature on
+  a roster; the caller does.
 - **Static corruption.** Sensors are corrupted before setup. Adaptive
   corruption is not analysed. A sensor compromised mid-generation exposes
   its roots and therefore its own pairwise masks for the whole generation.
   There is no forward secrecy within a generation.
-- **Random-oracle and PRF assumptions on Ascon.** A3 and A5 are standard
-  heuristics for a sponge, not properties proved for Ascon.
+- **Random-oracle assumption on Ascon.** A3 is a heuristic, and it treats two
+  functions built on one permutation as independent.
 - **Echo-tag length.** Tags are 128 bits. A failed quorum can be retried, so
   the adversary may make many online attempts at `2^-128` each.
 - **Security level.** ML-KEM-512, Ascon-AEAD128 and 128-bit tags target NIST
