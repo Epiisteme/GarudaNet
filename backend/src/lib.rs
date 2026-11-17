@@ -26,7 +26,9 @@ pub mod pqc_join;
 pub mod protocol;
 #[cfg(feature = "pqc")]
 pub mod research;
+pub mod rounds;
 pub mod shamir;
+pub mod transport;
 
 pub type NodeId = u16;
 pub type Epoch = u32;

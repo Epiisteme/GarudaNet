@@ -17,10 +17,10 @@
 use ascon_hash::{AsconHash256, Digest as _};
 
 use crate::{
-    DIGEST_BYTES, Digest, Error, FRAGMENT_BYTES, KeyHandle, LinkKeyHandles,
+    DIGEST_BYTES, DOWNLINK, Digest, Error, FRAGMENT_BYTES, KeyHandle, LinkKeyHandles,
     ML_DSA_44_PUBLIC_KEY_BYTES, ML_DSA_44_SIGNATURE_BYTES, ML_DSA_65_PUBLIC_KEY_BYTES,
     ML_DSA_65_SIGNATURE_BYTES, ML_KEM_512_CIPHERTEXT_BYTES, ML_KEM_512_PUBLIC_KEY_BYTES,
-    NONCE_BYTES, ProtectedKemStore, Result, decapsulate_derive_and_erase,
+    NONCE_BYTES, ProtectedKemStore, Result, UPLINK, decapsulate_derive_and_erase,
 };
 
 pub const SUITE_ML_KEM_512_ML_DSA_44_ASCON: u8 = 0x01;
@@ -70,8 +70,6 @@ const REQUEST_LABEL: &[u8] = b"EPICWSN-v1/join-request";
 const TRANSCRIPT_LABEL: &[u8] = b"EPICWSN-v1/join-transcript";
 const CONFIRMATION_LABEL: &[u8] = b"EPICWSN-v1/join-confirmation";
 const FRAGMENT_LABEL: &[u8] = b"fragment-object";
-const UPLINK: u8 = 0;
-const DOWNLINK: u8 = 1;
 
 /// Ascon-Hash256 over the concatenation of `parts`, as on the host.
 pub fn hash(parts: &[&[u8]]) -> Digest {
@@ -94,6 +92,8 @@ pub struct ObjectBuffer<const N: usize> {
     total: u16,
     expected: Digest,
     active: bool,
+    /// False when every fragment was authenticated before it was pushed.
+    check_digest: bool,
 }
 
 /// Buffer sized for the largest join object (M2).
@@ -117,6 +117,7 @@ impl<const N: usize> ObjectBuffer<N> {
             total: 0,
             expected: [0; DIGEST_BYTES],
             active: false,
+            check_digest: true,
         }
     }
 
@@ -134,6 +135,17 @@ impl<const N: usize> ObjectBuffer<N> {
         self.total = total;
         self.expected = expected;
         self.active = true;
+        self.check_digest = true;
+        Ok(())
+    }
+
+    /// Starts reassembly of an object whose fragments the caller
+    /// authenticates one by one before pushing them, as the framed link
+    /// does with the link AEAD. No object digest is announced or checked:
+    /// each fragment is already bound to its object, offset and length.
+    pub fn begin_authenticated(&mut self, object_id: u8, total: u16) -> Result<()> {
+        self.begin(object_id, total, [0; DIGEST_BYTES])?;
+        self.check_digest = false;
         Ok(())
     }
 
@@ -191,7 +203,7 @@ impl<const N: usize> ObjectBuffer<N> {
             return Err(Error::Incomplete);
         }
         let object = &self.bytes[..usize::from(self.total)];
-        if hash(&[FRAGMENT_LABEL, object]) != self.expected {
+        if self.check_digest && hash(&[FRAGMENT_LABEL, object]) != self.expected {
             return Err(Error::Authentication);
         }
         Ok(object)
@@ -204,6 +216,7 @@ impl<const N: usize> ObjectBuffer<N> {
         self.total = 0;
         self.expected = [0; DIGEST_BYTES];
         self.active = false;
+        self.check_digest = true;
     }
 }
 

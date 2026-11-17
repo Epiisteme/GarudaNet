@@ -2,7 +2,13 @@
 #![forbid(unsafe_code)]
 
 mod join;
+mod link;
+mod rounds;
+mod secagg;
 pub use join::*;
+pub use link::*;
+pub use rounds::*;
+pub use secagg::*;
 
 pub const MAX_MEMBERS: usize = 64;
 pub const MAX_DIMENSIONS: usize = 8;
@@ -22,6 +28,9 @@ pub const AEAD_KEY_BYTES: usize = 16;
 pub const NONCE_BYTES: usize = 16;
 pub const DIGEST_BYTES: usize = 32;
 pub const FRAME_HEADER_BYTES: usize = 12;
+/// Frame directions, as used in the AEAD nonce.
+pub const UPLINK: u8 = 0;
+pub const DOWNLINK: u8 = 1;
 
 pub type Digest = [u8; 32];
 pub type KeyHandle = u16;
@@ -45,6 +54,16 @@ pub enum Error {
     Fragment,
     /// The object is not complete yet.
     Incomplete,
+    /// Fewer members, survivors or roster echoes than the threshold.
+    Threshold,
+    /// A second, different survivor roster was presented for one epoch.
+    Equivocation,
+    /// A member set or member identifier does not match the round.
+    Roster,
+    /// The same dealer, sender or object was presented twice.
+    Duplicate,
+    /// A share does not match the dealer's commitment.
+    InvalidShare,
 }
 
 pub type Result<T> = core::result::Result<T, Error>;

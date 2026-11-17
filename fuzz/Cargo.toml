@@ -56,3 +56,15 @@ name = "fuzz_core_join"
 path = "fuzz_targets/fuzz_core_join.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "fuzz_core_secagg"
+path = "fuzz_targets/fuzz_core_secagg.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_link"
+path = "fuzz_targets/fuzz_link.rs"
+test = false
+doc = false

@@ -10,7 +10,7 @@
 set -eu
 
 SECONDS_PER_TARGET="${1:-300}"
-TARGETS="fuzz_frame_open fuzz_join_decode fuzz_fragment_reassembly fuzz_journal_recover fuzz_gateway_verify fuzz_secagg_decode fuzz_core_join"
+TARGETS="fuzz_frame_open fuzz_join_decode fuzz_fragment_reassembly fuzz_journal_recover fuzz_gateway_verify fuzz_secagg_decode fuzz_core_join fuzz_core_secagg fuzz_link"
 
 command -v cargo >/dev/null 2>&1 || { echo "cargo is required" >&2; exit 2; }
 cargo fuzz --version >/dev/null 2>&1 || {

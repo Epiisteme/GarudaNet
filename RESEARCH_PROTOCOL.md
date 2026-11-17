@@ -18,17 +18,32 @@
    `security/secagg-privacy.md` and `security/tla/GarudaNetSecAgg.tla`.
 7. The allocation-free sensor core completes an M1-M4 join with the host
    gateway using fixed buffers (`backend/tests/core_join.rs`).
+8. The allocation-free sensor core runs the sensor side of the aggregation
+   rounds in fixed memory, produces the objects of the host sensor byte for
+   byte, and aggregates with host sensors against the host gateway
+   (`backend/tests/core_secagg.rs`).
+9. Every object of an aggregation epoch crosses the sensor link in
+   authenticated, replay-protected fragments, and the gateway accepts an
+   object only from the sensor whose link key authenticated it
+   (`backend/src/transport.rs`, `backend/src/rounds.rs`). Sensor and
+   gateway commit each epoch to a counter that survives a restart before
+   they seal a frame for it, so a restart reuses no nonce.
 
 ## Experiment matrix
 
 The executable host benchmark runs 5, 16, 32 and 64 aggregation members and
 reports median, p95 and worst elapsed time, pairwise state cost and aggregate
 correctness. It runs packet-loss cases at 0%, 5%, 15% and 30%, an authenticated
-adaptive-policy case, thirteen negative security cases, and the real
-five-witness ML-KEM/ML-DSA/Ascon transaction. Three of the cases exercise the
-aggregation layer: a forged recovery share, an equivocating aggregator, and a
-sensor that drops out and returns. The scale rows also report the per-epoch
-wire cost of dealing, share delivery, roster echo and release.
+adaptive-policy case, sixteen security cases, and the real
+five-witness ML-KEM/ML-DSA/Ascon transaction. Six of the cases exercise the
+aggregation layer: a forged recovery share, an equivocating aggregator, a
+sensor that drops out and returns, an epoch carried entirely in frames with
+a corrupted and a repeated fragment, a deal presented in another sensor's
+name, and sensors of the embedded core aggregating next to host sensors.
+The scale rows also report the per-epoch wire cost of dealing, share
+delivery, roster echo and release, and the frames and bytes on the air for
+one sensor. A separate table reports the static memory of the rounds in the
+embedded core.
 
 Physical experiments use the same profile on Cortex-M4 and Cortex-M33 boards:
 cycles, peak stack, flash, calibrated energy, radio delivery/latency and TVLA.

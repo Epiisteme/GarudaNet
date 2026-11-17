@@ -39,6 +39,30 @@ impl SignedSurvivorRoster {
         Ok(out)
     }
 
+    /// Wire encoding: the roster, then the length-prefixed signature.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut out = self.roster.encode()?;
+        let len = u16::try_from(self.signature.len()).map_err(|_| Error::InvalidFrame)?;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&self.signature);
+        Ok(out)
+    }
+
+    pub fn decode(input: &[u8]) -> Result<Self> {
+        if input.len() < SurvivorRoster::ENCODED_BYTES + 2 {
+            return Err(Error::InvalidFrame);
+        }
+        let (roster, rest) = input.split_at(SurvivorRoster::ENCODED_BYTES);
+        let (len, signature) = rest.split_at(2);
+        if usize::from(u16::from_le_bytes([len[0], len[1]])) != signature.len() {
+            return Err(Error::InvalidFrame);
+        }
+        Ok(Self {
+            roster: SurvivorRoster::decode(roster)?,
+            signature: signature.to_vec(),
+        })
+    }
+
     /// Authenticates the roster as coming from the aggregator. This protects
     /// against outsiders only. Protection against an equivocating aggregator
     /// comes from the pairwise roster echo in `aggregation::SecAggNode`.
@@ -118,6 +142,7 @@ pub struct Aggregator {
     submissions: BTreeMap<NodeId, Submission>,
     signed_roster: Option<SignedSurvivorRoster>,
     echoes: Vec<RosterEcho>,
+    echo_senders: BTreeSet<NodeId>,
     releases: BTreeMap<NodeId, UnmaskRelease>,
     faults: Vec<ShareFault>,
 }
@@ -151,9 +176,35 @@ impl Aggregator {
             submissions: BTreeMap::new(),
             signed_roster: None,
             echoes: Vec::new(),
+            echo_senders: BTreeSet::new(),
             releases: BTreeMap::new(),
             faults: Vec::new(),
         })
+    }
+
+    /// Restores an aggregator whose last advertised epoch was `last_epoch`
+    /// and whose accumulator chain stood at `previous_chain`. Both must come
+    /// from durable storage. A restarted aggregator that began again at
+    /// epoch 0 would advertise epochs it has already used.
+    pub fn resume(
+        cluster: u8,
+        generation: u32,
+        members: impl IntoIterator<Item = NodeId>,
+        threshold: usize,
+        dimensions: usize,
+        previous_chain: Digest,
+        last_epoch: Epoch,
+    ) -> Result<Self> {
+        let mut aggregator = Self::new(
+            cluster,
+            generation,
+            members,
+            threshold,
+            dimensions,
+            previous_chain,
+        )?;
+        aggregator.epoch = last_epoch;
+        Ok(aggregator)
     }
 
     pub fn context(&self) -> EpochContext {
@@ -167,6 +218,11 @@ impl Aggregator {
 
     pub fn participants(&self) -> &BTreeSet<NodeId> {
         &self.participants
+    }
+
+    /// The survivor roster of the current epoch, once it is frozen.
+    pub fn signed_roster(&self) -> Option<&SignedSurvivorRoster> {
+        self.signed_roster.as_ref()
     }
 
     /// Shares that failed verification in the current epoch.
@@ -198,6 +254,7 @@ impl Aggregator {
         self.submissions.clear();
         self.signed_roster = None;
         self.echoes.clear();
+        self.echo_senders.clear();
         self.releases.clear();
         self.faults.clear();
         self.state = AggregatorState::Advertised;
@@ -314,6 +371,12 @@ impl Aggregator {
             })
         {
             return Err(Error::RosterMismatch);
+        }
+        // One echo set per survivor and one echo per recipient. Without
+        // this a single survivor could flood every other survivor's relay.
+        let recipients: BTreeSet<NodeId> = echoes.iter().map(|echo| echo.recipient).collect();
+        if recipients.len() != echoes.len() || !self.echo_senders.insert(sender) {
+            return Err(Error::DuplicateId);
         }
         self.echoes.extend_from_slice(echoes);
         Ok(())

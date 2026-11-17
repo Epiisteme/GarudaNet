@@ -88,6 +88,13 @@ impl EpochContext {
         out
     }
 
+    pub fn decode(input: &[u8]) -> Result<Self> {
+        let mut cursor = Cursor::new(input);
+        let context = Self::read(&mut cursor)?;
+        cursor.finish()?;
+        Ok(context)
+    }
+
     fn read(cursor: &mut Cursor<'_>) -> Result<Self> {
         Ok(Self {
             cluster: cursor.u8()?,
@@ -284,6 +291,34 @@ impl PairwiseRoots {
     fn root(&self, peer: NodeId) -> Result<&Seed> {
         self.roots.get(&peer).ok_or(Error::RosterMismatch)
     }
+
+    /// Provisions these roots into an embedded core root table, as a
+    /// device would after mask-key establishment. The table must belong to
+    /// the same node, cluster and generation and must still be empty.
+    pub fn install_into<const M: usize>(
+        &self,
+        table: &mut garudanet_core::RootTable<M>,
+    ) -> Result<()> {
+        use garudanet_core::PairwiseRoots as _;
+        if table.node() != self.node
+            || table.cluster() != self.cluster
+            || table.generation() != self.generation
+            || table.peers() != 0
+        {
+            return Err(Error::InvalidConfig("root table belongs to another node"));
+        }
+        // Checked before the first root is written: a table is provisioned
+        // completely or not at all.
+        if self.roots.keys().any(|peer| usize::from(*peer) > M) {
+            return Err(Error::InvalidConfig("root table cannot hold this roster"));
+        }
+        for (peer, root) in &self.roots {
+            table
+                .install(*peer, root)
+                .map_err(|_| Error::InvalidConfig("root table cannot hold this roster"))?;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for PairwiseRoots {
@@ -297,6 +332,43 @@ pub struct Submission {
     pub node: NodeId,
     pub masked: Reading,
     pub commitment: Digest,
+}
+
+impl Submission {
+    pub fn encoded_len(dimensions: usize) -> usize {
+        1 + 4 * dimensions + 32
+    }
+
+    /// Wire encoding of a masked input: dimension count, masked values,
+    /// integrity checksum. The submitting node is named by the frame that
+    /// carries it, not by the object.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let dimensions = u8::try_from(self.masked.len()).map_err(|_| Error::InvalidFrame)?;
+        let mut out = Vec::with_capacity(Self::encoded_len(self.masked.len()));
+        out.push(dimensions);
+        for value in &self.masked {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        out.extend_from_slice(&self.commitment);
+        Ok(out)
+    }
+
+    /// Decodes a masked input received from `node`.
+    pub fn decode(node: NodeId, input: &[u8]) -> Result<Self> {
+        let mut cursor = Cursor::new(input);
+        let dimensions = usize::from(cursor.u8()?);
+        let mut masked = Vec::with_capacity(dimensions);
+        for _ in 0..dimensions {
+            masked.push(cursor.u32()?);
+        }
+        let commitment = cursor.array()?;
+        cursor.finish()?;
+        Ok(Self {
+            node,
+            masked,
+            commitment,
+        })
+    }
 }
 
 pub fn range_check(reading: &[u32], max_value: u32) -> Result<()> {
@@ -918,7 +990,14 @@ impl SecAggNode {
         self.last_epoch
     }
 
-    fn context(&self, epoch: Epoch) -> EpochContext {
+    /// Epoch of the round in progress, if this node has dealt and has not
+    /// aborted since.
+    pub fn round_epoch(&self) -> Option<Epoch> {
+        self.round.as_ref().map(|round| round.context.epoch)
+    }
+
+    /// The context this node uses for `epoch`.
+    pub fn context(&self, epoch: Epoch) -> EpochContext {
         EpochContext {
             cluster: self.roots.cluster(),
             generation: self.roots.generation(),
@@ -1288,6 +1367,11 @@ pub(crate) mod test_support {
     /// Test-only read access to one pairwise root.
     pub fn root_of(roots: &PairwiseRoots, peer: NodeId) -> &Seed {
         roots.root(peer).unwrap()
+    }
+
+    /// Test-only read access to one pairwise root of a node.
+    pub fn root_of_node(node: &SecAggNode, peer: NodeId) -> &Seed {
+        node.roots.root(peer).unwrap()
     }
 
     /// Roots for a complete pairwise graph. Tests stand in for the ML-KEM

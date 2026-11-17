@@ -131,6 +131,18 @@ export interface ResearchBenchmark {
     share_delivery_bytes: number
     roster_echo_bytes: number
     unmask_release_bytes: number
+    epoch_uplink_frames: number
+    epoch_uplink_air_bytes: number
+    epoch_downlink_frames: number
+    epoch_downlink_air_bytes: number
+  }>
+  core_memory: Array<{
+    members: number
+    driver_bytes: number
+    root_table_bytes: number
+    reply_buffer_bytes: number
+    radio_frame_bytes: number
+    total_bytes: number
   }>
   packet_loss: Array<{
     packet_loss_percent: number

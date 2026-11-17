@@ -322,8 +322,16 @@ binds it to what it released, not to the truth.
 - **Configuration is assumed authentic.** `SecAggNode` takes the threshold as
   a constructor argument and the roster from the verified certificate
   directory. Neither is bound into the key-establishment transcript. The
-  sensor state machine does not itself verify the aggregator's signature on
-  a roster; the caller does.
+  host sensor state machine does not itself verify the aggregator's
+  signature on a roster; its driver (`rounds::SensorRounds`) does. The
+  embedded core's state machine accepts only a `VerifiedRoster`, which
+  cannot be built without that check. The proof does not rely on the
+  signature either way.
+- **Two implementations of the sensor.** The rules of section 3 are
+  implemented by the host `SecAggNode` and by the allocation-free
+  `garudanet_core::SensorSecAgg`. They are tested against each other for
+  equal output and equal acceptance (`backend/tests/core_secagg.rs`,
+  `fuzz_core_secagg`). No proof connects either to the model.
 - **Static corruption.** Sensors are corrupted before setup. Adaptive
   corruption is not analysed. A sensor compromised mid-generation exposes
   its roots and therefore its own pairwise masks for the whole generation.

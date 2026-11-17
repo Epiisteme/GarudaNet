@@ -3,29 +3,23 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    Digest, Epoch, NodeId, Reading,
+    Epoch, NodeId, Reading,
     accumulator::Witness,
-    aggregation::{
-        OsEntropy, RosterEcho, SecAggNode, ShareDeal, ShareDelivery, Submission, SurvivorRoster,
-        UnmaskRelease, collusion_bound,
-    },
+    aggregation::{OsEntropy, SecAggNode, Submission, UnmaskRelease, collusion_bound},
     error::{Error, Result},
-    frame::{Header, MessageType, ReplayWindow, open_frame, seal_frame},
     join::{DeviceCertificate, DeviceRole, JoinParameters, LinkKeyState, SessionKeys},
     mask_keys::{PeerDirectory, establish_pairwise_roots},
     pqc::{MlDsa44Identity, MlDsa65Identity, MlDsa65Verifier},
     pqc_join::{JoinEvidence, SensorJoin, gateway_accept_request, issue_ml_dsa_certificate},
-    protocol::{
-        Aggregator, Attestation, AttestationSigner, AttestationVerifier, GatewayPolicy,
-        SignedSurvivorRoster,
-    },
+    protocol::{Aggregator, Attestation, AttestationSigner, AttestationVerifier, GatewayPolicy},
+    rounds::{Downlink, GatewayRounds, SensorRounds, VolatileEpoch},
+    transport::ObjectKind,
 };
 
 const CLUSTER: u8 = 1;
 const EPOCH: u32 = 1;
 const MASK_KEY_GENERATION: u32 = 1;
 const GATEWAY_ID: NodeId = 100;
-const UPLINK: u8 = 0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SensorDemoReport {
@@ -54,6 +48,11 @@ pub struct SensorDemoReport {
     pub collusion_bound: usize,
     /// A release carrying a forged share was rejected by the aggregator.
     pub forged_share_rejected: bool,
+    /// Frames that crossed the sensor links in the first epoch, both ways.
+    /// Every aggregation object travels in them.
+    pub epoch_frames: usize,
+    /// Bytes on the air for those frames, headers and tags included.
+    pub epoch_air_bytes: usize,
     /// Aggregate of a second epoch in which the last sensor dropped after
     /// masking. `None` when the roster is too small to lose a sensor.
     pub dropout_epoch_aggregate: Option<Reading>,
@@ -105,38 +104,6 @@ fn execute_authenticated_join(
     ))
 }
 
-fn encode_submission(submission: &Submission) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(1 + submission.masked.len() * 4 + 32);
-    payload.push(submission.masked.len() as u8);
-    for value in &submission.masked {
-        payload.extend_from_slice(&value.to_le_bytes());
-    }
-    payload.extend_from_slice(&submission.commitment);
-    payload
-}
-
-fn decode_submission(node: NodeId, payload: &[u8]) -> Result<Submission> {
-    let Some((&dimensions, rest)) = payload.split_first() else {
-        return Err(Error::InvalidFrame);
-    };
-    let vector_bytes = usize::from(dimensions) * 4;
-    if dimensions == 0 || rest.len() != vector_bytes + 32 {
-        return Err(Error::InvalidFrame);
-    }
-    let masked = rest[..vector_bytes]
-        .chunks_exact(4)
-        .map(|bytes| u32::from_le_bytes(bytes.try_into().expect("four-byte chunk")))
-        .collect();
-    let commitment: Digest = rest[vector_bytes..]
-        .try_into()
-        .map_err(|_| Error::InvalidFrame)?;
-    Ok(Submission {
-        node,
-        masked,
-        commitment,
-    })
-}
-
 /// Runs a complete transaction with two sensor nodes and one gateway. The
 /// gateway co-locates the design's AGN/ACC roles for this small demonstration.
 pub fn run_two_node_gateway_demo() -> Result<TwoNodeDemoReport> {
@@ -177,22 +144,89 @@ struct EpochOutcome {
     forged_share_rejected: bool,
     share_deal_bytes: usize,
     unmask_release_bytes: usize,
+    frames: usize,
+    air_bytes: usize,
 }
 
 struct Cluster<'a> {
-    node_ids: &'a [NodeId],
-    nodes: &'a mut [SecAggNode],
-    node_links: &'a [LinkKeyState],
-    gateway_links: &'a [LinkKeyState],
-    replay_windows: &'a mut [ReplayWindow],
-    coordinator: &'a mut Aggregator,
+    sensors: &'a mut [SensorRounds],
+    sensor_epochs: &'a mut [VolatileEpoch],
+    rounds: &'a mut GatewayRounds,
+    gateway_epoch: &'a mut VolatileEpoch,
     gateway: &'a mut GatewayPolicy,
     gateway_identity: &'a MlDsa65Identity,
 }
 
-/// Runs one aggregation epoch end to end. Every protocol object crosses its
-/// wire encoding, masked inputs travel in Ascon frames, and `lost` names the
-/// sensors whose masked input never reaches the gateway.
+/// Frames and bytes that crossed the links in one epoch.
+#[derive(Default)]
+struct Traffic {
+    frames: usize,
+    bytes: usize,
+}
+
+impl Traffic {
+    fn count(&mut self, frames: &[Vec<u8>]) {
+        self.frames += frames.len();
+        self.bytes += frames.iter().map(Vec::len).sum::<usize>();
+    }
+}
+
+type Answer = (NodeId, ObjectKind, Vec<u8>);
+
+/// Delivers downlink frames to their sensors and collects each sensor's
+/// answer object.
+fn deliver(
+    cluster: &mut Cluster<'_>,
+    down: Downlink,
+    readings: &[Reading],
+    traffic: &mut Traffic,
+) -> Result<Vec<Answer>> {
+    let verifier = cluster.gateway_identity.verifier();
+    let mut rng = OsEntropy;
+    let mut answers = Vec::new();
+    for (sensor, frames) in down {
+        traffic.count(&frames);
+        let index = cluster
+            .sensors
+            .iter()
+            .position(|candidate| candidate.node().id() == sensor)
+            .ok_or(Error::RosterMismatch)?;
+        for frame in &frames {
+            if let Some((kind, object)) = cluster.sensors[index].on_frame(
+                frame,
+                &readings[index],
+                &mut rng,
+                &verifier,
+                &mut cluster.sensor_epochs[index],
+            )? {
+                answers.push((sensor, kind, object));
+            }
+        }
+    }
+    Ok(answers)
+}
+
+/// Seals a sensor's answer into uplink frames.
+fn seal_answer(
+    cluster: &mut Cluster<'_>,
+    answer: &Answer,
+    traffic: &mut Traffic,
+) -> Result<Vec<Vec<u8>>> {
+    let (sensor, kind, object) = answer;
+    let endpoint = cluster
+        .sensors
+        .iter_mut()
+        .find(|candidate| candidate.node().id() == *sensor)
+        .ok_or(Error::RosterMismatch)?;
+    let frames = endpoint.seal_object(*kind, object)?;
+    traffic.count(&frames);
+    Ok(frames)
+}
+
+/// Runs one aggregation epoch end to end. Every protocol object travels in
+/// authenticated, replay-protected, fragmented Ascon frames in both
+/// directions, and `lost` names the sensors whose masked input never
+/// reaches the gateway.
 fn run_epoch(
     cluster: &mut Cluster<'_>,
     epoch: Epoch,
@@ -200,127 +234,91 @@ fn run_epoch(
     lost: &BTreeSet<NodeId>,
 ) -> Result<EpochOutcome> {
     let gateway_verifier = cluster.gateway_identity.verifier();
-    let mut rng = OsEntropy;
+    let mut traffic = Traffic::default();
 
-    // Rounds 0 and 1: advertise, then collect one share deal per sensor and
-    // route each sealed share pair to its holder.
-    cluster.coordinator.advertise(epoch)?;
+    // Round 1: the advertisement goes down, one share deal per sensor
+    // comes up.
+    let down = cluster.rounds.advertise(epoch, cluster.gateway_epoch)?;
     let mut share_deal_bytes = 0;
-    for node in cluster.nodes.iter_mut() {
-        let wire = node.deal(epoch, &mut rng)?.encode()?;
-        share_deal_bytes = wire.len();
-        cluster.coordinator.accept_deal(ShareDeal::decode(&wire)?)?;
-    }
-    let participants = cluster.coordinator.close_dealing()?;
-    for node in cluster.nodes.iter_mut() {
-        for delivery in cluster.coordinator.deliveries_for(node.id())? {
-            node.receive_share(&ShareDelivery::decode(&delivery.encode()?)?)?;
+    for answer in deliver(cluster, down, readings, &mut traffic)? {
+        share_deal_bytes = answer.2.len();
+        for frame in seal_answer(cluster, &answer, &mut traffic)? {
+            cluster.rounds.on_frame(&frame)?;
         }
     }
 
-    // Round 2: masked inputs in authenticated, replay-protected frames.
-    let mut frames = Vec::with_capacity(cluster.nodes.len());
-    for (index, node) in cluster.nodes.iter_mut().enumerate() {
-        let submission = node.mask(&participants, &readings[index])?;
-        frames.push(seal_frame(
-            Header {
-                message_type: MessageType::R2,
-                cluster: CLUSTER,
-                source: cluster.node_ids[index],
-                epoch,
-                sequence: 1,
-            },
-            UPLINK,
-            &cluster.node_links[index].active().uplink,
-            &encode_submission(&submission),
-        )?);
-    }
-
-    let mut tampered = frames[0].clone();
-    let last = tampered.last_mut().ok_or(Error::InvalidFrame)?;
-    *last ^= 1;
-    if !matches!(
-        open_frame(&tampered, UPLINK, &cluster.gateway_links[0].active().uplink),
-        Err(Error::Authentication)
-    ) {
-        return Err(Error::Integrity);
-    }
-
-    let mut received = Vec::with_capacity(frames.len());
-    for (index, frame) in frames.iter().enumerate() {
-        if lost.contains(&cluster.node_ids[index]) {
+    // Round 2: every participant receives the participant set and the
+    // share pairs addressed to it, and answers with its masked input.
+    let down = cluster.rounds.close_dealing()?;
+    let mut frame_bytes = Vec::with_capacity(cluster.sensors.len());
+    let mut received = Vec::with_capacity(cluster.sensors.len());
+    let mut first_input = None;
+    for answer in deliver(cluster, down, readings, &mut traffic)? {
+        let frames = seal_answer(cluster, &answer, &mut traffic)?;
+        frame_bytes.push(frames.iter().map(Vec::len).sum());
+        if first_input.is_none() {
+            // A single flipped bit must fail authentication and must not
+            // touch the replay window.
+            let mut tampered = frames[0].clone();
+            let last = tampered.last_mut().ok_or(Error::InvalidFrame)?;
+            *last ^= 1;
+            if cluster.rounds.on_frame(&tampered) != Err(Error::Authentication) {
+                return Err(Error::Integrity);
+            }
+            first_input = Some((answer.0, frames[0].clone()));
+        }
+        if lost.contains(&answer.0) {
             continue;
         }
-        let header = Header::decode(frame)?;
-        cluster.replay_windows[index].precheck(epoch, header.epoch, header.sequence)?;
-        let (opened_header, plaintext) =
-            open_frame(frame, UPLINK, &cluster.gateway_links[index].active().uplink)?;
-        cluster.replay_windows[index].commit(epoch, header.epoch, header.sequence)?;
-        if opened_header.message_type != MessageType::R2
-            || opened_header.source != cluster.node_ids[index]
-            || opened_header.cluster != CLUSTER
-        {
-            return Err(Error::InvalidFrame);
+        for frame in &frames {
+            if let Some((sensor, _, object)) = cluster.rounds.on_frame(frame)? {
+                received.push(Submission::decode(sensor, &object)?);
+            }
         }
-        let submission = decode_submission(opened_header.source, &plaintext)?;
-        cluster.coordinator.submit(submission.clone())?;
-        received.push(submission);
     }
-    if !matches!(
-        cluster.replay_windows[0].precheck(epoch, epoch, 1),
-        Err(Error::Replay)
-    ) {
-        return Err(Error::Replay);
+    // An accepted frame cannot be delivered a second time.
+    if let Some((sensor, frame)) = first_input {
+        if !lost.contains(&sensor) && cluster.rounds.on_frame(&frame) != Err(Error::Replay) {
+            return Err(Error::Replay);
+        }
     }
 
     // Round 3: the gateway signs the roster. Each survivor checks that
     // signature, then echoes the roster to every other survivor under a
     // pairwise key the gateway does not hold.
-    let signed: SignedSurvivorRoster = cluster
-        .coordinator
-        .freeze_roster(cluster.gateway_identity)?
-        .clone();
-    let roster = SurvivorRoster::decode(&signed.roster.encode()?)?;
-    signed.verify(&gateway_verifier)?;
-    for node in cluster.nodes.iter_mut() {
-        if roster.survivors.contains(&node.id()) {
-            let echoes = node.echo(&roster)?;
-            cluster.coordinator.relay_echoes(node.id(), &echoes)?;
+    let down = cluster.rounds.freeze_roster(cluster.gateway_identity)?;
+    for answer in deliver(cluster, down, readings, &mut traffic)? {
+        for frame in seal_answer(cluster, &answer, &mut traffic)? {
+            cluster.rounds.on_frame(&frame)?;
         }
     }
 
     // Round 4: a survivor that holds a quorum of echoes releases one share
     // per participant. The aggregator verifies every share against the
     // dealer's commitments.
+    let down = cluster.rounds.relay_echoes()?;
     let mut forged_share_rejected = false;
     let mut unmask_release_bytes = 0;
-    for node in cluster.nodes.iter_mut() {
-        if !roster.survivors.contains(&node.id()) {
-            continue;
-        }
-        let mut echoes = Vec::new();
-        for echo in cluster.coordinator.echoes_for(node.id()) {
-            echoes.push(RosterEcho::decode(&echo.encode())?);
-        }
-        let wire = node.release(&roster, &echoes)?.encode()?;
-        unmask_release_bytes = wire.len();
-        let release = UnmaskRelease::decode(&wire)?;
+    for answer in deliver(cluster, down, readings, &mut traffic)? {
+        unmask_release_bytes = answer.2.len();
         if !forged_share_rejected {
             // Demonstrate the check once: a single flipped bit in one share
             // makes the whole release unacceptable.
-            let mut forged = release.clone();
+            let mut forged = UnmaskRelease::decode(&answer.2)?;
             if let Some(share) = forged.self_mask_shares.values_mut().next() {
                 share.value[0] ^= 1;
             }
             forged_share_rejected =
-                cluster.coordinator.accept_release(forged) == Err(Error::InvalidShare);
+                cluster.rounds.aggregator_mut().accept_release(forged) == Err(Error::InvalidShare);
             if !forged_share_rejected {
                 return Err(Error::Integrity);
             }
         }
-        cluster.coordinator.accept_release(release)?;
+        for frame in seal_answer(cluster, &answer, &mut traffic)? {
+            cluster.rounds.on_frame(&frame)?;
+        }
     }
-    let (attestation, accumulator) = cluster.coordinator.finalize(cluster.gateway_identity)?;
+    let (attestation, accumulator) = cluster.rounds.finalize(cluster.gateway_identity)?;
 
     let witnesses: Vec<Witness> = received
         .iter()
@@ -334,10 +332,12 @@ fn run_epoch(
     Ok(EpochOutcome {
         attestation,
         witnesses: witnesses.len(),
-        frame_bytes: frames.iter().map(Vec::len).collect(),
+        frame_bytes,
         forged_share_rejected,
         share_deal_bytes,
         unmask_release_bytes,
+        frames: traffic.frames,
+        air_bytes: traffic.bytes,
     })
 }
 
@@ -428,15 +428,21 @@ pub fn run_gateway_demo_with_readings(node_readings: Vec<Reading>) -> Result<Sen
     let (roots, mask_key_bytes) =
         establish_pairwise_roots(CLUSTER, MASK_KEY_GENERATION, &directory, &identities)?;
     let pairwise_roots = roots.values().map(|own| own.peers().len()).sum::<usize>() / 2;
-    let mut nodes: Vec<SecAggNode> = roots
+    // Each sensor and the gateway run the rounds over the link keys their
+    // join established.
+    let mut sensors: Vec<SensorRounds> = roots
         .into_values()
-        .map(|roots| SecAggNode::new(roots, threshold))
+        .zip(&node_link_states)
+        .map(|(roots, link)| {
+            Ok(SensorRounds::new(
+                SecAggNode::new(roots, threshold)?,
+                CLUSTER,
+                GATEWAY_ID,
+                link.active().clone(),
+            ))
+        })
         .collect::<Result<_>>()?;
-
-    let mut replay_windows: Vec<_> = (0..participant_count)
-        .map(|_| ReplayWindow::default())
-        .collect();
-    let mut coordinator = Aggregator::new(
+    let coordinator = Aggregator::new(
         CLUSTER,
         MASK_KEY_GENERATION,
         node_ids.clone(),
@@ -444,14 +450,24 @@ pub fn run_gateway_demo_with_readings(node_readings: Vec<Reading>) -> Result<Sen
         2,
         [0; 32],
     )?;
+    let mut rounds = GatewayRounds::new(
+        coordinator,
+        GATEWAY_ID,
+        node_ids
+            .iter()
+            .copied()
+            .zip(gateway_link_states.iter().map(|link| link.active().clone())),
+    );
     let mut gateway = GatewayPolicy::new(node_ids.clone(), threshold, 2, 0, [0; 32])?;
+    // The demonstration keeps its epoch counters in memory. A deployment
+    // keeps them in a hardware monotonic counter.
+    let mut sensor_epochs = vec![VolatileEpoch::default(); participant_count];
+    let mut gateway_epoch = VolatileEpoch::default();
     let mut cluster = Cluster {
-        node_ids: &node_ids,
-        nodes: &mut nodes,
-        node_links: &node_link_states,
-        gateway_links: &gateway_link_states,
-        replay_windows: &mut replay_windows,
-        coordinator: &mut coordinator,
+        sensors: &mut sensors,
+        sensor_epochs: &mut sensor_epochs,
+        rounds: &mut rounds,
+        gateway_epoch: &mut gateway_epoch,
         gateway: &mut gateway,
         gateway_identity: &gateway_identity,
     };
@@ -498,6 +514,9 @@ pub fn run_gateway_demo_with_readings(node_readings: Vec<Reading>) -> Result<Sen
     {
         return Err(Error::Integrity);
     }
+    // The next epoch's frames use the new generation on both ends.
+    sensors[0].set_link_keys(node_link_states[0].active().clone());
+    rounds.set_link_keys(node_ids[0], gateway_link_states[0].active().clone())?;
 
     Ok(SensorDemoReport {
         node_readings,
@@ -521,6 +540,8 @@ pub fn run_gateway_demo_with_readings(node_readings: Vec<Reading>) -> Result<Sen
         unmask_release_bytes: first.unmask_release_bytes,
         collusion_bound: collusion_bound(participant_count, threshold),
         forged_share_rejected: first.forged_share_rejected,
+        epoch_frames: first.frames,
+        epoch_air_bytes: first.air_bytes,
         dropout_epoch_aggregate,
         rejoined_epoch_aggregate,
     })
@@ -567,8 +588,15 @@ mod tests {
         assert_eq!(report.pairwise_roots, 10);
         assert_eq!(report.collusion_bound, 0);
         assert!(report.forged_share_rejected);
-        assert_eq!(report.share_deal_bytes, ShareDeal::encoded_len(5));
+        assert_eq!(
+            report.share_deal_bytes,
+            crate::aggregation::ShareDeal::encoded_len(5)
+        );
         assert_eq!(report.unmask_release_bytes, UnmaskRelease::encoded_len(5));
+        // Every object of the epoch crossed a link: 33 bytes of header,
+        // fragment header and tag per frame on top of the objects.
+        assert!(report.epoch_frames > 5 * 8);
+        assert!(report.epoch_air_bytes > report.epoch_frames * 33);
         assert!(report.mask_key_uplink_bytes > 5 * 3_229);
         assert!(report.mask_key_relay_bytes > 5 * 4 * 3_229 + 10 * 768);
         // Sensor 5 ([23, 57]) drops in the second epoch and returns in the third.

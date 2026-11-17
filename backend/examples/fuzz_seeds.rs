@@ -195,6 +195,121 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let release = nodes[0].release(&roster, &echoes)?;
     write("fuzz_secagg_decode", "unmask-release", &release.encode()?)?;
 
+    // A complete, valid input for the differential target of the embedded
+    // core's rounds. The fixture is that of `fuzz_core_secagg`: four
+    // members, threshold three, roots and entropy derived from constants.
+    {
+        use garudanet::{
+            aggregation::{Entropy, PairwiseRoots},
+            crypto::{hash, xof},
+            rounds::encode_echoes,
+        };
+        struct Fixed {
+            seed: [u8; 32],
+            counter: u64,
+        }
+        impl Entropy for Fixed {
+            fn fill(&mut self, output: &mut [u8]) -> garudanet::error::Result<()> {
+                xof(&[&self.seed, &self.counter.to_le_bytes()], output);
+                self.counter += 1;
+                Ok(())
+            }
+        }
+        let mut cluster = Vec::new();
+        for id in 1..=4u16 {
+            let roots = (1..=4u16)
+                .filter(|peer| *peer != id)
+                .map(|peer| {
+                    let (low, high) = (peer.min(id), peer.max(id));
+                    (
+                        peer,
+                        hash(&[b"fuzz-root", &low.to_le_bytes(), &high.to_le_bytes()]),
+                    )
+                })
+                .collect();
+            cluster.push(SecAggNode::new(PairwiseRoots::new(1, 1, id, roots)?, 3)?);
+        }
+        let mut deals = Vec::new();
+        for node in cluster.iter_mut() {
+            let label = if node.id() == 2 {
+                0x51
+            } else {
+                node.id() as u8
+            };
+            deals.push(node.deal(
+                1,
+                &mut Fixed {
+                    seed: [label; 32],
+                    counter: 1 << 32,
+                },
+            )?);
+        }
+        let participants: BTreeSet<u16> = (1..=4).collect();
+        let mut seed = vec![0u8, 3];
+        for node in cluster.iter_mut() {
+            for deal in &deals {
+                if deal.dealer != node.id() {
+                    let delivery = deal.delivery_for(node.id())?;
+                    if node.id() == 2 {
+                        seed.extend_from_slice(&delivery.encode()?);
+                    }
+                    node.receive_share(&delivery)?;
+                }
+            }
+            node.mask(&participants, &[7, 9])?;
+        }
+        let roster = SurvivorRoster {
+            context: deals[0].context,
+            participants,
+            survivors: [1, 2, 3].into(),
+        };
+        seed.extend_from_slice(&0b1111u64.to_le_bytes());
+        seed.extend_from_slice(&roster.encode()?);
+        // The second roster drops sensor 3 instead of sensor 4.
+        let other = SurvivorRoster {
+            survivors: [1, 2, 4].into(),
+            ..roster.clone()
+        };
+        seed.extend_from_slice(&other.encode()?);
+        let mut relayed = Vec::new();
+        for node in cluster.iter_mut().take(3) {
+            relayed.extend(
+                node.echo(&roster)?
+                    .into_iter()
+                    .filter(|echo| echo.recipient == 2),
+            );
+        }
+        seed.extend_from_slice(&encode_echoes(&relayed));
+        write("fuzz_core_secagg", "full-round", &seed)?;
+        // The same round with each out-of-order or repeated step switched on.
+        for flag in [0x01u8, 0x02, 0x04, 0x08, 0x10, 0x20, 0x14] {
+            let mut variant = seed.clone();
+            variant[0] = flag;
+            write(
+                "fuzz_core_secagg",
+                &format!("full-round-{flag:02x}"),
+                &variant,
+            )?;
+        }
+        // The same round cut short after the deliveries and after the roster.
+        write("fuzz_core_secagg", "deliveries-only", &seed[..2 + 3 * 156])?;
+        write(
+            "fuzz_core_secagg",
+            "no-echoes",
+            &seed[..seed.len() - relayed.len() * 20],
+        )?;
+    }
+    // Scripts for the link target: in-order delivery, both directions and
+    // both senders, with a later kind and a later epoch.
+    for selector in 0..4u8 {
+        let mut script = vec![selector | 0x40];
+        for index in 0..16u8 {
+            script.extend_from_slice(&[0, index, 0, 0]);
+        }
+        script.extend_from_slice(&[3, 0, 0, 0, 0, 0, 0, 0, 2, 1, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0]);
+        write("fuzz_link", &format!("script-{selector}"), &script)?;
+    }
+
     println!("fuzz seeds written under {}", root.display());
     Ok(())
 }

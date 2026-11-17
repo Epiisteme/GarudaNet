@@ -18,6 +18,8 @@ pub enum MessageType {
     JoinConfirm = 0x4,
     JoinRoster = 0x5,
     SeedRelay = 0x6,
+    /// Share release, the fourth aggregation round.
+    R4 = 0x7,
     R0 = 0x8,
     R1 = 0x9,
     R2 = 0xA,
@@ -37,6 +39,7 @@ impl TryFrom<u8> for MessageType {
             0x4 => Self::JoinConfirm,
             0x5 => Self::JoinRoster,
             0x6 => Self::SeedRelay,
+            0x7 => Self::R4,
             0x8 => Self::R0,
             0x9 => Self::R1,
             0xA => Self::R2,

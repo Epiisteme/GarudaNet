@@ -5,8 +5,12 @@
 //! cargo run -p garudanet --release --example secagg_costs
 //! ```
 //!
-//! Every number is the length of an object produced by the protocol code,
-//! before link framing and fragmentation. Host run; not a radio measurement.
+//! The first table gives lengths of objects produced by the protocol code.
+//! The second gives what those objects cost on the framed link: frames and
+//! bytes on the air, with 33 bytes of header, fragment header and tag per
+//! 64-byte fragment. The third gives the static memory of a sensor's
+//! rounds in the allocation-free core. Host run; not a radio or
+//! microcontroller measurement.
 
 #[cfg(feature = "pqc")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -15,12 +19,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     use garudanet::{
         aggregation::{
-            RosterEcho, ShareDeal, ShareDelivery, SurvivorRoster, UnmaskRelease, collusion_bound,
+            RosterEcho, ShareDeal, Submission, SurvivorRoster, UnmaskRelease, collusion_bound,
         },
         join::DeviceRole,
         mask_keys::{PeerDirectory, establish_pairwise_roots},
         pqc::{MlDsa44Identity, MlDsa65Identity},
         pqc_join::issue_ml_dsa_certificate,
+        research::run_research_benchmark,
+        rounds::share_deliveries_len,
+        transport::{fragment_count, framed_len},
     };
 
     println!(
@@ -58,7 +65,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // Per sensor, per epoch.
         let deal = ShareDeal::encoded_len(members);
-        let delivery = (members - 1) * ShareDelivery::ENCODED_BYTES;
+        let delivery = share_deliveries_len(members);
         let echo = (members - 1) * RosterEcho::ENCODED_BYTES;
         let release = UnmaskRelease::encoded_len(members);
         println!(
@@ -80,6 +87,59 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("setup-up, setup-down: mean bytes per sensor for one mask-key generation");
     println!("deal, delivery, echo, release, epoch-up: bytes per sensor per epoch");
     println!("survivor roster: {} bytes", SurvivorRoster::ENCODED_BYTES);
+
+    println!();
+    println!(
+        "{:>3} | {:>9} {:>8} {:>9} | {:>11} {:>10} {:>11}",
+        "n", "up-frames", "up-bytes", "up-air", "down-frames", "down-bytes", "down-air"
+    );
+    for members in [5usize, 8, 16, 32, 64] {
+        let echoes = (members - 1) * RosterEcho::ENCODED_BYTES;
+        let up = [
+            ShareDeal::encoded_len(members),
+            Submission::encoded_len(4),
+            echoes,
+            UnmaskRelease::encoded_len(members),
+        ];
+        let down = [
+            10,
+            share_deliveries_len(members),
+            SurvivorRoster::ENCODED_BYTES + 2 + 3_309,
+            echoes,
+        ];
+        println!(
+            "{:>3} | {:>9} {:>8} {:>9} | {:>11} {:>10} {:>11}",
+            members,
+            up.iter().copied().map(fragment_count).sum::<usize>(),
+            up.iter().sum::<usize>(),
+            up.iter().copied().map(framed_len).sum::<usize>(),
+            down.iter().copied().map(fragment_count).sum::<usize>(),
+            down.iter().sum::<usize>(),
+            down.iter().copied().map(framed_len).sum::<usize>(),
+        );
+    }
+    println!("per sensor per epoch, every sensor present, four dimensions;");
+    println!("up: deal, masked input, echoes, release; down: advertisement,");
+    println!("share deliveries, signed roster, relayed echoes");
+
+    println!();
+    println!(
+        "{:>3} | {:>7} {:>6} {:>6} {:>7} | {:>6}",
+        "n", "driver", "roots", "reply", "frames", "total"
+    );
+    for memory in run_research_benchmark()?.core_memory {
+        println!(
+            "{:>3} | {:>7} {:>6} {:>6} {:>7} | {:>6}",
+            memory.members,
+            memory.driver_bytes,
+            memory.root_table_bytes,
+            memory.reply_buffer_bytes,
+            memory.radio_frame_bytes,
+            memory.total_bytes
+        );
+    }
+    println!("static bytes of one sensor's aggregation rounds in garudanet-core,");
+    println!("from size_of on this host");
     Ok(())
 }
 

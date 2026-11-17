@@ -16,13 +16,16 @@ use zeroize::Zeroize;
 use crate::{
     Digest, Epoch, NodeId, Reading, Seed,
     aggregation::{
-        OsEntropy, PairwiseRoots, RosterEcho, SecAggNode, ShareDeal, ShareDelivery, SurvivorRoster,
-        UnmaskRelease, collusion_bound, mask_reading, unmask,
+        Entropy, OsEntropy, PairwiseRoots, RosterEcho, SecAggNode, ShareDeal, ShareDelivery,
+        Submission, SurvivorRoster, UnmaskRelease, collusion_bound, mask_reading, unmask,
     },
     crypto::{AeadKey, hash, open, os_random, seal, xof},
     demo::run_five_node_gateway_demo,
     error::{Error, Result},
+    join::SessionKeys,
     protocol::{Aggregator, AttestationSigner, AttestationVerifier},
+    rounds::{Downlink, GatewayRounds, SensorRounds, VolatileEpoch, share_deliveries_len},
+    transport::{ObjectKind, fragment_count, framed_len},
 };
 
 pub const RESEARCH_PROFILE: &str = "GARUDA-PQ-CRASH-SECAGG-1";
@@ -785,6 +788,33 @@ pub struct ScaleMeasurement {
     pub roster_echo_bytes: usize,
     /// Per survivor, per epoch: shares released for unmasking.
     pub unmask_release_bytes: usize,
+    /// Per sensor, per epoch, every sensor present, four dimensions: link
+    /// frames the sensor sends for its deal, masked input, echoes and
+    /// release.
+    pub epoch_uplink_frames: usize,
+    /// Bytes on the air for those frames: objects plus 33 bytes per frame.
+    pub epoch_uplink_air_bytes: usize,
+    /// Link frames the sensor receives: advertisement, share deliveries,
+    /// signed roster and relayed echoes.
+    pub epoch_downlink_frames: usize,
+    pub epoch_downlink_air_bytes: usize,
+}
+
+/// Static memory one sensor needs for the aggregation rounds in the
+/// allocation-free core, from `size_of` on this host. It bounds the
+/// structures; it is not a measurement on a microcontroller.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CoreMemoryMeasurement {
+    pub members: usize,
+    /// Round state machine, link state and the downlink reassembly buffer.
+    pub driver_bytes: usize,
+    /// Pairwise roots of the other members.
+    pub root_table_bytes: usize,
+    /// Buffer for the largest object the sensor sends, its share deal.
+    pub reply_buffer_bytes: usize,
+    /// One radio frame in each direction.
+    pub radio_frame_bytes: usize,
+    pub total_bytes: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -824,6 +854,7 @@ pub struct ResearchBenchmarkReport {
     pub crypto_witnesses: usize,
     pub security_cases: Vec<SecurityCase>,
     pub scale: Vec<ScaleMeasurement>,
+    pub core_memory: Vec<CoreMemoryMeasurement>,
     pub packet_loss: Vec<LossMeasurement>,
     pub wire: WireMeasurement,
     pub adaptive_policy: AdaptivePolicy,
@@ -857,7 +888,7 @@ fn percentile(sorted: &[u128], numerator: usize, denominator: usize) -> u128 {
 /// measures aggregation arithmetic and protocol logic; the ML-KEM
 /// establishment of these roots is exercised and measured in `mask_keys`
 /// and in the gateway demonstration.
-fn random_cluster(members: usize, threshold: usize) -> Result<Vec<SecAggNode>> {
+fn random_roots(members: usize) -> Result<Vec<PairwiseRoots>> {
     let mut edge_roots: BTreeMap<(NodeId, NodeId), Seed> = BTreeMap::new();
     for left in 1..=members as NodeId {
         for right in (left + 1)..=members as NodeId {
@@ -866,17 +897,24 @@ fn random_cluster(members: usize, threshold: usize) -> Result<Vec<SecAggNode>> {
             edge_roots.insert((left, right), root);
         }
     }
-    let nodes = (1..=members as NodeId)
+    let roots = (1..=members as NodeId)
         .map(|id| {
             let roots = (1..=members as NodeId)
                 .filter(|peer| *peer != id)
                 .map(|peer| (peer, edge_roots[&(id.min(peer), id.max(peer))]))
                 .collect();
-            SecAggNode::new(PairwiseRoots::new(1, 1, id, roots)?, threshold)
+            PairwiseRoots::new(1, 1, id, roots)
         })
         .collect();
     edge_roots.values_mut().for_each(Seed::zeroize);
-    nodes
+    roots
+}
+
+fn random_cluster(members: usize, threshold: usize) -> Result<Vec<SecAggNode>> {
+    random_roots(members)?
+        .into_iter()
+        .map(|roots| SecAggNode::new(roots, threshold))
+        .collect()
 }
 
 struct BenchmarkEpoch {
@@ -1113,6 +1151,21 @@ fn scale_measurement(members: usize) -> Result<ScaleMeasurement> {
     }
     samples.sort_unstable();
     let threshold = members * 2 / 3 + 1;
+    // Objects of one epoch with every sensor present, four dimensions and
+    // an ML-DSA-65 roster signature, as they cross the framed link.
+    let echoes = (members - 1) * RosterEcho::ENCODED_BYTES;
+    let uplink = [
+        ShareDeal::encoded_len(members),
+        Submission::encoded_len(4),
+        echoes,
+        UnmaskRelease::encoded_len(members),
+    ];
+    let downlink = [
+        10,
+        share_deliveries_len(members),
+        SurvivorRoster::ENCODED_BYTES + 2 + 3_309,
+        echoes,
+    ];
     Ok(ScaleMeasurement {
         members,
         pairwise_edges: members * (members - 1) / 2,
@@ -1127,7 +1180,477 @@ fn scale_measurement(members: usize) -> Result<ScaleMeasurement> {
         share_delivery_bytes: (members - 1) * ShareDelivery::ENCODED_BYTES,
         roster_echo_bytes: (members - 1) * RosterEcho::ENCODED_BYTES,
         unmask_release_bytes: UnmaskRelease::encoded_len(members),
+        epoch_uplink_frames: uplink.iter().copied().map(fragment_count).sum(),
+        epoch_uplink_air_bytes: uplink.iter().copied().map(framed_len).sum(),
+        epoch_downlink_frames: downlink.iter().copied().map(fragment_count).sum(),
+        epoch_downlink_air_bytes: downlink.iter().copied().map(framed_len).sum(),
     })
+}
+
+fn core_memory() -> Vec<CoreMemoryMeasurement> {
+    macro_rules! profile {
+        ($members:literal) => {{
+            const DOWN: usize = garudanet_core::max_downlink_object_len($members);
+            let driver_bytes = std::mem::size_of::<garudanet_core::SensorRounds<$members, DOWN>>();
+            let root_table_bytes = std::mem::size_of::<garudanet_core::RootTable<$members>>();
+            let reply_buffer_bytes = garudanet_core::max_uplink_object_len($members);
+            let radio_frame_bytes = 2 * std::mem::size_of::<garudanet_core::RadioFrame>();
+            CoreMemoryMeasurement {
+                members: $members,
+                driver_bytes,
+                root_table_bytes,
+                reply_buffer_bytes,
+                radio_frame_bytes,
+                total_bytes: driver_bytes
+                    + root_table_bytes
+                    + reply_buffer_bytes
+                    + radio_frame_bytes,
+            }
+        }};
+    }
+    vec![profile!(16), profile!(32), profile!(64)]
+}
+
+const FRAMED_GATEWAY: NodeId = 100;
+const FRAMED_UPLINK: garudanet_core::KeyHandle = 1;
+const FRAMED_DOWNLINK: garudanet_core::KeyHandle = 2;
+const FRAMED_CORE_DOWN: usize = garudanet_core::max_downlink_object_len(8);
+
+fn core_fault(error: garudanet_core::Error) -> Error {
+    match error {
+        garudanet_core::Error::Replay => Error::Replay,
+        garudanet_core::Error::Authentication => Error::Authentication,
+        garudanet_core::Error::Equivocation => Error::Equivocation,
+        garudanet_core::Error::InvalidShare => Error::InvalidShare,
+        garudanet_core::Error::Roster => Error::RosterMismatch,
+        _ => Error::InvalidState,
+    }
+}
+
+/// Host stand-in for the protected link-key store of a core sensor.
+struct BenchmarkStore {
+    keys: BTreeMap<garudanet_core::KeyHandle, AeadKey>,
+}
+
+impl garudanet_core::ProtectedKeyStore for BenchmarkStore {
+    fn seal(
+        &mut self,
+        key: garudanet_core::KeyHandle,
+        nonce: &[u8; 16],
+        aad: &[u8],
+        plaintext: &[u8],
+        output: &mut [u8],
+    ) -> garudanet_core::Result<usize> {
+        let key = self
+            .keys
+            .get(&key)
+            .ok_or(garudanet_core::Error::Authentication)?;
+        let sealed =
+            seal(key, nonce, aad, plaintext).map_err(|_| garudanet_core::Error::Authentication)?;
+        output
+            .get_mut(..sealed.len())
+            .ok_or(garudanet_core::Error::Capacity)?
+            .copy_from_slice(&sealed);
+        Ok(sealed.len())
+    }
+
+    fn open(
+        &mut self,
+        key: garudanet_core::KeyHandle,
+        nonce: &[u8; 16],
+        aad: &[u8],
+        ciphertext: &[u8],
+        output: &mut [u8],
+    ) -> garudanet_core::Result<usize> {
+        let key = self
+            .keys
+            .get(&key)
+            .ok_or(garudanet_core::Error::Authentication)?;
+        let opened =
+            open(key, nonce, aad, ciphertext).map_err(|_| garudanet_core::Error::Authentication)?;
+        output
+            .get_mut(..opened.len())
+            .ok_or(garudanet_core::Error::Capacity)?
+            .copy_from_slice(&opened);
+        Ok(opened.len())
+    }
+
+    fn erase(&mut self, key: garudanet_core::KeyHandle) -> garudanet_core::Result<()> {
+        self.keys.remove(&key);
+        Ok(())
+    }
+
+    fn is_erased(&self, key: garudanet_core::KeyHandle) -> garudanet_core::Result<bool> {
+        Ok(!self.keys.contains_key(&key))
+    }
+}
+
+impl garudanet_core::JoinSignatures for BenchmarkSigner {
+    fn verify(
+        &mut self,
+        _key: &[u8],
+        message: &[&[u8]],
+        signature: &[u8],
+    ) -> garudanet_core::Result<()> {
+        if AttestationVerifier::verify(self, &message.concat(), signature) {
+            Ok(())
+        } else {
+            Err(garudanet_core::Error::Authentication)
+        }
+    }
+
+    fn sign(&mut self, _message: &[&[u8]], _output: &mut [u8]) -> garudanet_core::Result<usize> {
+        Err(garudanet_core::Error::InvalidState)
+    }
+}
+
+/// Entropy for both crates. `Fixed` replays one byte stream so that a host
+/// sensor and a core sensor can be compared; `Os` is the system source.
+enum BenchmarkEntropy {
+    Os,
+    Fixed { seed: Seed, counter: u64 },
+}
+
+impl BenchmarkEntropy {
+    fn draw(&mut self, output: &mut [u8]) -> Result<()> {
+        match self {
+            Self::Os => os_random(output),
+            Self::Fixed { seed, counter } => {
+                xof(&[seed.as_slice(), &counter.to_le_bytes()], output);
+                *counter += 1;
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Entropy for BenchmarkEntropy {
+    fn fill(&mut self, output: &mut [u8]) -> Result<()> {
+        self.draw(output)
+    }
+}
+
+impl garudanet_core::Entropy for BenchmarkEntropy {
+    fn fill(&mut self, output: &mut [u8]) -> garudanet_core::Result<()> {
+        self.draw(output)
+            .map_err(|_| garudanet_core::Error::EntropyHealth)
+    }
+}
+
+/// A sensor of the embedded core with host stand-ins for its services.
+struct CoreBenchSensor {
+    rounds: garudanet_core::SensorRounds<8, FRAMED_CORE_DOWN>,
+    store: BenchmarkStore,
+    roots: garudanet_core::RootTable<8>,
+    signatures: BenchmarkSigner,
+    entropy: BenchmarkEntropy,
+    monotonic: BenchmarkCounter,
+    reply: Vec<u8>,
+}
+
+/// Host stand-in for the epoch counter that survives a reset.
+struct BenchmarkCounter(Epoch);
+
+impl garudanet_core::MonotonicStorage for BenchmarkCounter {
+    fn epoch(&self) -> garudanet_core::Result<u32> {
+        Ok(self.0)
+    }
+
+    fn advance_epoch(&mut self, epoch: u32) -> garudanet_core::Result<()> {
+        if epoch <= self.0 {
+            return Err(garudanet_core::Error::Replay);
+        }
+        self.0 = epoch;
+        Ok(())
+    }
+
+    fn firmware_floor(&self) -> garudanet_core::Result<u32> {
+        Ok(0)
+    }
+
+    fn configuration_floor(&self) -> garudanet_core::Result<u32> {
+        Ok(0)
+    }
+}
+
+enum FramedSensor {
+    Host(Box<SensorRounds>),
+    Core(Box<CoreBenchSensor>),
+}
+
+type FramedAnswer = (NodeId, ObjectKind, Vec<u8>);
+
+/// A cluster whose aggregation objects all travel in link frames. Sensors
+/// named in `core` run the allocation-free core; the rest run the host
+/// sensor. The gateway is the host gateway in both cases.
+struct FramedCluster {
+    gateway: GatewayRounds,
+    gateway_epoch: VolatileEpoch,
+    sensors: Vec<FramedSensor>,
+    /// Epoch counters of the host sensors, by index.
+    host_epochs: Vec<VolatileEpoch>,
+    signer: BenchmarkSigner,
+    readings: Vec<Reading>,
+}
+
+fn framed_keys(sensor: NodeId) -> SessionKeys {
+    let material = hash(&[b"GarudaNet/benchmark-link/v1", &sensor.to_le_bytes()]);
+    let mut keys = SessionKeys {
+        uplink: [0; 16],
+        downlink: [0; 16],
+    };
+    keys.uplink.copy_from_slice(&material[..16]);
+    keys.downlink.copy_from_slice(&material[16..]);
+    keys
+}
+
+impl FramedCluster {
+    fn new(members: usize, threshold: usize, core: &[NodeId]) -> Result<Self> {
+        let signer = BenchmarkSigner { key: [0x42; 32] };
+        let aggregator = Aggregator::new(1, 1, 1..=members as NodeId, threshold, 2, [0; 32])?;
+        let mut sensors = Vec::with_capacity(members);
+        for roots in random_roots(members)? {
+            let id = roots.node();
+            let keys = framed_keys(id);
+            if !core.contains(&id) {
+                sensors.push(FramedSensor::Host(Box::new(SensorRounds::new(
+                    SecAggNode::new(roots, threshold)?,
+                    1,
+                    FRAMED_GATEWAY,
+                    keys,
+                ))));
+                continue;
+            }
+            let mut table = garudanet_core::RootTable::new(1, 1, id).map_err(core_fault)?;
+            roots.install_into(&mut table)?;
+            let secagg =
+                garudanet_core::SensorSecAgg::new(&table, threshold as u8).map_err(core_fault)?;
+            sensors.push(FramedSensor::Core(Box::new(CoreBenchSensor {
+                rounds: garudanet_core::SensorRounds::new(
+                    secagg,
+                    1,
+                    FRAMED_GATEWAY,
+                    garudanet_core::LinkKeyHandles {
+                        uplink: FRAMED_UPLINK,
+                        downlink: FRAMED_DOWNLINK,
+                    },
+                ),
+                store: BenchmarkStore {
+                    keys: BTreeMap::from([
+                        (FRAMED_UPLINK, keys.uplink),
+                        (FRAMED_DOWNLINK, keys.downlink),
+                    ]),
+                },
+                roots: table,
+                signatures: signer.clone(),
+                entropy: BenchmarkEntropy::Os,
+                monotonic: BenchmarkCounter(0),
+                reply: vec![0; garudanet_core::max_uplink_object_len(members)],
+            })));
+        }
+        Ok(Self {
+            gateway: GatewayRounds::new(
+                aggregator,
+                FRAMED_GATEWAY,
+                (1..=members as NodeId).map(|id| (id, framed_keys(id))),
+            ),
+            gateway_epoch: VolatileEpoch::default(),
+            sensors,
+            host_epochs: vec![VolatileEpoch::default(); members],
+            signer,
+            readings: (1..=members as u32).map(|id| vec![id, 100 + id]).collect(),
+        })
+    }
+
+    /// Delivers downlink frames and collects each sensor's answer object.
+    fn deliver(&mut self, down: Downlink) -> Result<Vec<FramedAnswer>> {
+        let mut answers = Vec::new();
+        for (id, frames) in down {
+            let index = usize::from(id) - 1;
+            let reading = &self.readings[index];
+            for frame in &frames {
+                let answer = match &mut self.sensors[index] {
+                    FramedSensor::Host(sensor) => sensor.on_frame(
+                        frame,
+                        reading,
+                        &mut OsEntropy,
+                        &self.signer,
+                        &mut self.host_epochs[index],
+                    )?,
+                    FramedSensor::Core(sensor) => {
+                        let sensor = &mut **sensor;
+                        let mut env = garudanet_core::RoundEnv {
+                            store: &mut sensor.store,
+                            roots: &mut sensor.roots,
+                            signatures: &mut sensor.signatures,
+                            entropy: &mut sensor.entropy,
+                            monotonic: &mut sensor.monotonic,
+                            gateway_key: &[],
+                        };
+                        match sensor
+                            .rounds
+                            .on_frame(&mut env, frame, reading, &mut sensor.reply)
+                            .map_err(core_fault)?
+                        {
+                            Some((kind, len)) => Some((
+                                ObjectKind::try_from(kind as u8)?,
+                                sensor.reply[..len].to_vec(),
+                            )),
+                            None => None,
+                        }
+                    }
+                };
+                if let Some((kind, object)) = answer {
+                    answers.push((id, kind, object));
+                }
+            }
+        }
+        Ok(answers)
+    }
+
+    /// Seals a sensor's answer into uplink frames.
+    fn seal(&mut self, answer: &FramedAnswer) -> Result<Vec<Vec<u8>>> {
+        let (id, kind, object) = answer;
+        match &mut self.sensors[usize::from(*id) - 1] {
+            FramedSensor::Host(sensor) => sensor.seal_object(*kind, object),
+            FramedSensor::Core(sensor) => {
+                let sensor = &mut **sensor;
+                let kind = garudanet_core::ObjectKind::from_u8(*kind as u8).map_err(core_fault)?;
+                (0..fragment_count(object.len()))
+                    .map(|index| {
+                        let mut frame = garudanet_core::RadioFrame::default();
+                        sensor
+                            .rounds
+                            .seal_fragment(&mut sensor.store, kind, object, index, &mut frame)
+                            .map_err(core_fault)?;
+                        Ok(frame.as_slice().to_vec())
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    fn exchange(&mut self, down: Downlink, silent: &BTreeSet<NodeId>) -> Result<()> {
+        for answer in self.deliver(down)? {
+            if silent.contains(&answer.0) {
+                continue;
+            }
+            for frame in self.seal(&answer)? {
+                self.gateway.on_frame(&frame)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs one epoch and reports whether the attested aggregate is the
+    /// sum of the readings of the sensors not in `lost`.
+    fn epoch(&mut self, epoch: Epoch, lost: &BTreeSet<NodeId>) -> Result<bool> {
+        let none = BTreeSet::new();
+        let down = self.gateway.advertise(epoch, &mut self.gateway_epoch)?;
+        self.exchange(down, &none)?;
+        let down = self.gateway.close_dealing()?;
+        self.exchange(down, lost)?;
+        let down = self.gateway.freeze_roster(&self.signer)?;
+        self.exchange(down, &none)?;
+        let down = self.gateway.relay_echoes()?;
+        self.exchange(down, &none)?;
+        let (attestation, _) = self.gateway.finalize(&self.signer)?;
+        let mut expected = vec![0u32; 2];
+        for (index, reading) in self.readings.iter().enumerate() {
+            if !lost.contains(&(index as NodeId + 1)) {
+                for (total, value) in expected.iter_mut().zip(reading) {
+                    *total += value;
+                }
+            }
+        }
+        Ok(
+            attestation.aggregate == expected
+                && self.gateway.aggregator().share_faults().is_empty(),
+        )
+    }
+}
+
+/// Every aggregation object travels in authenticated, fragmented frames:
+/// an epoch with a dropout is exact, and a corrupted or repeated fragment
+/// is refused without disturbing it.
+fn framed_objects_case() -> Result<bool> {
+    let mut cluster = FramedCluster::new(5, 3, &[])?;
+    let mut sound = cluster.epoch(1, &BTreeSet::new())?;
+
+    let down = cluster.gateway.advertise(2, &mut cluster.gateway_epoch)?;
+    let answers = cluster.deliver(down)?;
+    for (index, answer) in answers.iter().enumerate() {
+        let frames = cluster.seal(answer)?;
+        sound &= answer.1 == ObjectKind::ShareDeal && frames.len() > 1;
+        if index == 0 {
+            let mut tampered = frames[1].clone();
+            tampered[20] ^= 1;
+            sound &= cluster.gateway.on_frame(&tampered) == Err(Error::Authentication);
+        }
+        for frame in &frames {
+            cluster.gateway.on_frame(frame)?;
+        }
+        sound &= cluster.gateway.on_frame(&frames[0]) == Err(Error::Replay);
+    }
+    let lost = BTreeSet::from([5]);
+    let none = BTreeSet::new();
+    let down = cluster.gateway.close_dealing()?;
+    cluster.exchange(down, &lost)?;
+    let down = cluster.gateway.freeze_roster(&cluster.signer)?;
+    cluster.exchange(down, &none)?;
+    let down = cluster.gateway.relay_echoes()?;
+    cluster.exchange(down, &none)?;
+    let (attestation, _) = cluster.gateway.finalize(&cluster.signer)?;
+    sound &= attestation.aggregate == vec![1 + 2 + 3 + 4, 400 + 1 + 2 + 3 + 4];
+    Ok(sound)
+}
+
+/// The gateway accepts a deal or a release only from the sensor whose link
+/// key authenticated the frames that carried it.
+fn object_origin_case() -> Result<bool> {
+    let mut cluster = FramedCluster::new(5, 3, &[])?;
+    let down = cluster.gateway.advertise(1, &mut cluster.gateway_epoch)?;
+    let mut answers = cluster.deliver(down)?;
+    // Sensor 2 presents its deal as sensor 1's.
+    let mut forged = answers.remove(1);
+    forged.2[0] = 1;
+    let mut refused = false;
+    for frame in cluster.seal(&forged)? {
+        refused |= cluster.gateway.on_frame(&frame) == Err(Error::RosterMismatch);
+    }
+    // The genuine deals of the other sensors are still accepted.
+    for answer in &answers {
+        for frame in cluster.seal(answer)? {
+            cluster.gateway.on_frame(&frame)?;
+        }
+    }
+    Ok(refused && cluster.gateway.close_dealing().is_ok())
+}
+
+/// Sensors built from the allocation-free core take part in framed epochs
+/// next to host sensors, drop out and return, and a core sensor's deal is
+/// byte for byte the host sensor's under the same entropy.
+fn embedded_core_rounds_case() -> Result<bool> {
+    let mut cluster = FramedCluster::new(5, 3, &[1, 3])?;
+    let mut sound = cluster.epoch(1, &BTreeSet::new())?;
+    sound &= cluster.epoch(2, &BTreeSet::from([3, 4]))?;
+    sound &= cluster.epoch(3, &BTreeSet::new())?;
+
+    let mut roots = random_roots(4)?;
+    let roots = roots.remove(1);
+    let mut table = garudanet_core::RootTable::<8>::new(1, 1, roots.node()).map_err(core_fault)?;
+    roots.install_into(&mut table)?;
+    let mut core = garudanet_core::SensorSecAgg::<8>::new(&table, 3).map_err(core_fault)?;
+    let mut host = SecAggNode::new(roots, 3)?;
+    let fixed = || BenchmarkEntropy::Fixed {
+        seed: [0x6b; 32],
+        counter: 0,
+    };
+    let mut core_deal = vec![0u8; core.deal_len()];
+    core.deal(9, &mut table, &mut fixed(), &mut core_deal)
+        .map_err(core_fault)?;
+    sound &= core_deal == host.deal(9, &mut fixed())?.encode()?;
+    Ok(sound)
 }
 
 fn security_cases() -> Result<Vec<SecurityCase>> {
@@ -1288,6 +1811,21 @@ fn security_cases() -> Result<Vec<SecurityCase>> {
             epoch_scoped_recovery_case()?,
             "returned dropout masked by seeds never released",
         ),
+        (
+            "framed_objects",
+            framed_objects_case()?,
+            "every round object in authenticated fragments; tamper and replay refused",
+        ),
+        (
+            "object_origin",
+            object_origin_case()?,
+            "deal naming another sensor refused by the gateway",
+        ),
+        (
+            "embedded_core_rounds",
+            embedded_core_rounds_case()?,
+            "core sensors aggregate with host sensors; deal bytes identical",
+        ),
     ]
     .into_iter()
     .map(|(id, passed, evidence)| SecurityCase {
@@ -1362,6 +1900,7 @@ pub fn run_research_benchmark() -> Result<ResearchBenchmarkReport> {
             .into_iter()
             .map(scale_measurement)
             .collect::<Result<_>>()?,
+        core_memory: core_memory(),
         packet_loss,
         wire: WireMeasurement {
             json_bytes,
@@ -1504,7 +2043,27 @@ mod tests {
             [5, 16, 32, 64]
         );
         assert!(report.security_cases.iter().all(|case| case.passed));
+        assert_eq!(report.security_cases.len(), 16);
         assert!(report.scale.iter().all(|item| item.aggregate_correct));
+        let normative = &report.scale[2];
+        assert_eq!(
+            (
+                normative.epoch_uplink_frames,
+                normative.epoch_uplink_air_bytes
+            ),
+            (120, 11_517)
+        );
+        assert_eq!(
+            (
+                normative.epoch_downlink_frames,
+                normative.epoch_downlink_air_bytes
+            ),
+            (140, 13_431)
+        );
+        let memory = &report.core_memory[1];
+        assert_eq!(memory.members, 32);
+        assert_eq!(memory.reply_buffer_bytes, 5_723);
+        assert!(memory.total_bytes < 16 * 1024);
         assert!(report.physical.cortex_m4_cycles.is_none());
     }
 }

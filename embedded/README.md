@@ -3,8 +3,9 @@
 `crates/garudanet-core` is an allocation-free `#![no_std]` crate. Its limits
 are compile-time constants: 64 members, 8 dimensions, 32 fragments, 64 bytes
 per fragment, and 128 bytes per radio frame. The crate contains no allocator,
-filesystem, `Vec`, or map dependency. Its only dependency is `ascon-hash`
-without default features, for the transcript and object digests.
+filesystem, `Vec`, or map dependency. It depends on three crates, each
+without default features: `ascon-hash` for digests, key derivation and mask
+expansion, `ascon-aead` for sealing share pairs in place, and `zeroize`.
 
 ## Sensor-side join
 
@@ -41,10 +42,113 @@ Cortex-M hardware.
 ```sh
 cargo test -p garudanet --test core_join
 cargo check -p garudanet-core --target thumbv7em-none-eabihf
+cargo check -p garudanet-core --target wasm32-unknown-unknown
 ```
 
-The secure-aggregation rounds are host-side only. Their state uses heap
-collections and has not been ported to the core.
+## Sensor-side aggregation rounds
+
+Three modules run the sensor side of an aggregation epoch without
+allocation.
+
+- `src/secagg.rs`: `SensorSecAgg<M>` is the round state machine for member
+  identifiers up to `M`. It deals the two epoch secrets, stores the share
+  pairs addressed to it, masks one reading, echoes one survivor roster and
+  releases one share per participant. It enforces the same rules as the host
+  `SecAggNode`: one deal and one mask per epoch, one echoed roster, one
+  release, and no release without `threshold - 1` valid echoes.
+- `src/link.rs`: `LinkSender` and `LinkReceiver<N>` carry objects in
+  authenticated fragments. A frame is at most 97 bytes: 12 of header, 5 of
+  fragment header, up to 64 of object, 16 of tag.
+- `src/rounds.rs`: `SensorRounds<M, N>` joins the two. The firmware feeds it
+  every downlink frame. When a frame completes an object it runs the round
+  step and writes the answer into a caller buffer, which the firmware then
+  sends fragment by fragment.
+
+| Downlink object | Bytes at n = 32 | Round step | Uplink object | Bytes at n = 32 |
+| --- | ---: | --- | --- | ---: |
+| epoch advertisement | 10 | deal fresh epoch secrets | share deal | 5,723 |
+| participants and share deliveries | 4,844 | store shares, mask a reading | masked input | 49 |
+| signed survivor roster | 3,337 | verify signature, echo | roster echoes | 620 |
+| relayed echoes | 620 | check quorum, release shares | share release | 1,165 |
+
+Objects are read from and written to buffers the caller owns. The deal is
+built in place: both shares of a pair are written into their slot of the
+output and sealed there, so no second copy exists. On any failure the output
+is zeroed and the epoch is spent.
+
+Static memory for the rounds, from `size_of` on a host:
+
+| n | driver with reassembly buffer | root table | reply buffer | two radio frames | total |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 5,232 | 528 | 2,843 | 272 | 8,875 |
+| 32 | 8,280 | 1,040 | 5,723 | 272 | 15,315 |
+| 64 | 16,344 | 2,064 | 11,483 | 272 | 30,163 |
+
+The driver holds one share pair per member (64 bytes each), `M` rows of
+32-byte dealing scratch and the reassembly buffer for the largest downlink
+object. The reply buffer holds the largest uplink object, the share deal.
+The working memory of the Ascon and ML-DSA implementations is additional.
+The join and the rounds never run at the same time, so a firmware need not
+hold the join's 12.9 kB and these buffers together.
+
+Four boundaries stay with the application.
+
+- **Link keys.** Frames are sealed and opened through `ProtectedKeyStore`
+  with the uplink and downlink handles the join returned.
+- **Pairwise roots.** `PairwiseRoots` exposes one operation, a keyed
+  derivation, so a root never leaves its store. `RootTable<M>` is a software
+  implementation. A port with a secure partition implements the trait over
+  its own storage. What the state machine derives from a root is scoped to
+  one epoch: a mask seed, a share-wrap key, an echo key.
+- **The roster signature.** `VerifiedRoster` can only be built by verifying
+  the gateway's ML-DSA-65 signature through `JoinSignatures`, so the state
+  machine never sees an unsigned roster.
+
+- **The epoch counter.** The driver calls `MonotonicStorage::advance_epoch`
+  before it draws a secret or seals a frame for a new epoch, and refuses an
+  advertisement at or below the stored epoch. The host gateway and the host
+  sensor do the same through `rounds::EpochStore`.
+
+The sender numbers its frames from 1 in every epoch and keeps that counter
+in RAM. After a reset the firmware rebuilds the state machine with
+`SensorSecAgg::resume` from the stored epoch. The sensor then refuses the
+frames of the epoch it had started and stays silent until the next one,
+which is what keeps masks and nonces single-use. A driver also refuses any
+round object of an epoch it did not deal in, so a sensor that misses an
+advertisement takes no part in that epoch.
+
+`backend/tests/core_secagg.rs` runs these modules against the unmodified
+host gateway and host sensors. It compares the core's four uplink objects
+with the host sensor's byte for byte, runs clusters of core sensors and
+mixed clusters through epochs with dropouts, and checks the release rules
+against a gateway that signs two rosters. `fuzz_core_secagg` and `fuzz_link`
+check the core against the host on arbitrary input.
+
+```sh
+cargo test -p garudanet --test core_secagg
+```
+
+What this does not show:
+
+- The crate has been built for a target without `std`
+  (`wasm32-unknown-unknown`). It has not been built for or run on Cortex-M
+  hardware, and no cycle, stack or energy figure exists for the rounds.
+- The frames have not crossed a radio. The link provides the mechanism for
+  retransmission, a fresh sequence number per attempt. It has no
+  acknowledgement or timer policy; that belongs to the firmware.
+- The replay window is 64 frames wide. A fragment that arrives more than 64
+  frames late is refused and must be sent again.
+- The driver skips a share delivery that fails to open or to match its
+  commitment and keeps a count. It does not report the dealer, so a dealer
+  that seals garbage can make an epoch fail without being identified.
+- Epoch numbers come from the gateway and the counter only moves forward.
+  A gateway can therefore use up a sensor's counter. The gateway controls
+  liveness in any case; this adds that the damage outlasts a rekey.
+- A signed roster that fails verification uses up the roster of that epoch
+  for the sensor: the link delivers one object of each kind per epoch.
+- The sensor side of mask-key establishment is host only
+  (`backend/src/mask_keys.rs`). The core is handed its roots through
+  `RootTable::install`.
 
 The application supplies implementations of `Radio`, `RawEntropy`,
 `AtomicSlots`, `MonotonicStorage`, `ProtectedKeyStore`,

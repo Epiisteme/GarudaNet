@@ -23,15 +23,16 @@ aggregation, an Axum/Tokio gateway, and an interactive operations console.
 | PQ identity and join (§5, §7) | PA-signed device-certificate policy, revocation/role/epoch checks, ML-KEM-512 adapter, ML-DSA-44 (sensor) / ML-DSA-65 (PA/gateway) identity adapter, full transcript binding, mutual confirmation, labelled key derivation |
 | Ephemeral KEM lifecycle | Single-use ML-KEM decapsulation key, zeroize-on-drop host adapter, verified erasure before M3, and an opaque-handle `ProtectedKemStore` embedded boundary |
 | Fragmentation (§6.3) | 64-byte fragments, out-of-order reassembly, duplicate/conflict checks, object-level Ascon-Hash256 validation |
+| Framed aggregation rounds (§6, §8) | Every object of an aggregation epoch, in both directions, travels in Ascon-AEAD128 link frames of at most 97 bytes: each 64-byte fragment is authenticated on its own and bound to sender, epoch, sequence, object kind, offset and length; replay precheck before the tag, commit after; retransmission under fresh sequence numbers; the gateway accepts a deal, echo set or release only from the sensor whose link key authenticated it; sensor and gateway commit each epoch to a counter that survives a restart before they seal a frame for it |
 | Pairwise mask keys (§8) | Sensor-to-sensor ML-KEM-512 establishment of pairwise roots through the untrusted gateway: ML-DSA-signed generation keys, signed ciphertext digests, key confirmation, transcript-bound derivation, generation-key erasure |
 | Secure aggregation (§8) | Double masking over 32-bit modular vectors with epoch-scoped secrets: fresh self-mask and recovery seeds every epoch, Shamir GF(2^8) sharing under pairwise AEAD keys, hash commitments to every share and secret, verified reconstruction, pairwise roster echo, single release per epoch, fail-closed threshold and complete dropout-edge enforcement, range-check and clip utilities |
 | Accumulator (§9) | Domain-separated Merkle tree, chained epoch digest, membership witnesses, adjacency-based non-membership witnesses |
 | Aggregator/GW (§10) | Epoch state machine, signed attestation, gateway membership/threshold/dimension/replay policy, Tokio/Axum JSON control plane |
 | Persistence (§10.2) | Hardware-authenticated hash-chain journal, disruption-safe A/B slots, monotonic epoch/version floors, boot recovery proofs, and verified reset key erasure |
-| Embedded core | Independent allocation-free `no_std` crate with fixed-capacity frames, replay state, TRNG health tests, opaque protected-key handles, Zephyr/RIOT adapter contracts, and a complete sensor-side M1-M4 join: a 9,374-byte reassembly buffer, in-place parsers and a state machine that interoperates with the host gateway |
+| Embedded core | Independent allocation-free `no_std` crate with fixed-capacity frames, replay state, TRNG health tests, opaque protected-key handles, Zephyr/RIOT adapter contracts, a complete sensor-side M1-M4 join (a 9,374-byte reassembly buffer, in-place parsers and a state machine that interoperates with the host gateway), and the sensor side of the aggregation rounds: the deal, mask, echo and release state machine over fixed arrays, the framed link, and a driver that turns downlink frames into uplink objects, byte-compatible with the host |
 | Revocation & rejoin | Epoch-scoped revocation list distribution, max CRL size, offline-sensor policy, make-before-break rekey wired to management message profile (ManagementPayload) |
 | Threat model | Documented in `security/threat-model.md` — assets (A1–A12), adversaries (ADV-1–ADV-6), explicit non-goals (NG-1–NG-6), and claim→assumption mapping |
-| Fuzz testing | Seven cargo-fuzz targets: frame open, join decode, fragment reassembly, journal recover, gateway verify, secure-aggregation and mask-key decoders with round-trip checks, and the embedded join parsers with a differential reassembly check against the host; property test for "AEAD fail ⇒ no replay commit" |
+| Fuzz testing | Nine cargo-fuzz targets: frame open, join decode, fragment reassembly, journal recover, gateway verify, secure-aggregation and mask-key decoders with round-trip checks, the embedded join parsers with a differential reassembly check against the host, the embedded aggregation rounds checked step by step against the host sensor, and the framed link with the host and core receivers checked against each other; property test for "AEAD fail ⇒ no replay commit" |
 | Doctoral research profile | Attested private bounds, full-vector manifests, robust private-shard aggregation, fresh-secret group ratchet, unified crash recovery, authenticated adaptive policy, canonical CBOR/CoAP protected objects, TVLA analysis and an executable 5/16/32/64-node benchmark |
 
 The default parameter profile is `n=32`, `t=22`, `d=4`, `R=2^32`, a
@@ -51,9 +52,29 @@ each remove one rule and must fail.
 
 The layer detects forged shares and missing recovery edges. It does not stop
 a malicious sensor from biasing the sum through its own input, and the proof
-is written, not machine checked. At `n = 32` a sensor sends about 7.5 kB per
-epoch for dealing, echoing and releasing. `security/scalability-analysis.md`
-has the measured costs.
+is written, not machine checked. At `n = 32` a sensor sends about 7.5 kB of
+objects per epoch for dealing, masking, echoing and releasing, which is
+11.5 kB on the air in 120 link frames, and it receives 13.4 kB in 140 frames.
+`security/scalability-analysis.md` has the measured costs.
+
+### Where the rounds run
+
+The sensor side of the rounds exists twice. `backend/src/aggregation.rs` and
+`backend/src/rounds.rs` are the host reference. `crates/garudanet-core` holds
+the same state machine without allocation, with the link layer and a driver,
+for a sensor node. `backend/tests/core_secagg.rs` runs the core against the
+host gateway and host sensors over frames and compares the core's deal,
+masked input, echoes and release with the host's byte for byte. At `n = 32`
+the core needs 15.3 kB of static memory for the rounds. That figure comes
+from `size_of` on a host. Nothing here has run on a microcontroller or over
+a radio, and the sensor side of mask-key establishment is still host only:
+the core is handed its pairwise roots.
+
+Two liveness limits are worth knowing. A dealer that seals garbage to its
+share holders makes the epoch fail, and the gateway cannot tell which dealer
+it was: holders skip the bad shares and report nothing. And the gateway
+chooses epoch numbers, so it can exhaust a sensor's epoch counter. Neither
+affects privacy.
 
 ## Verification
 
@@ -74,11 +95,15 @@ scripts/run-fuzz.sh 300         # nightly toolchain and cargo-fuzz
 
 `backend/tests/core_join.rs` runs the embedded core's join state machine
 against the host gateway, with every object fragmented and reassembled in the
-core's fixed buffer.
+core's fixed buffer. `backend/tests/core_secagg.rs` does the same for the
+aggregation rounds: core sensors, alone and mixed with host sensors, run
+whole epochs against the host gateway over the framed link, with dropouts,
+a misbehaving gateway, lost and reordered fragments and a sensor reset.
 
 The demo joins three sensors, establishes their pairwise mask roots over
 ML-KEM-512, and runs three aggregation epochs: all present, one dropout, and
-the dropout returned. It then verifies the accumulator chain at the gateway
+the dropout returned. Every aggregation object crosses the sensor links in
+authenticated, fragmented frames, under the link keys of the joins. It then verifies the accumulator chain at the gateway
 boundary. Every aggregation secret in the demonstration (pairwise roots, epoch
 seeds, polynomial coefficients) and every join nonce comes from the
 operating-system entropy source. PA and gateway
@@ -98,6 +123,7 @@ topology the gateway co-locates the aggregator and accumulator roles. Each node
 executes the certificate-authenticated ML-KEM-512 join, establishes a pairwise
 mask root with the other node, deals shares of its epoch secrets, encrypts its
 masked reading in an Ascon-AEAD128 frame, and sends it to the gateway. The
+deals, share deliveries, roster, echoes and releases travel in frames too. The
 gateway rejects tampering and replay, verifies every released share against
 its commitment, reconstructs the self-mask seeds, verifies the ML-DSA-65
 attestation and both Merkle witnesses, and releases only the aggregate.

@@ -18,6 +18,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             report.pairwise_roots, report.mask_key_uplink_bytes, report.share_deal_bytes
         );
         println!(
+            "epoch_frames={} epoch_air_bytes={}",
+            report.epoch_frames, report.epoch_air_bytes
+        );
+        println!(
             "forged_share_rejected={} dropout_epoch_aggregate={:?} rejoined_epoch_aggregate={:?}",
             report.forged_share_rejected,
             report.dropout_epoch_aggregate,
