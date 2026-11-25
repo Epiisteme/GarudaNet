@@ -310,6 +310,84 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         write("fuzz_link", &format!("script-{selector}"), &script)?;
     }
 
+    // Scripts for the key-establishment target. The first byte is the
+    // number of advertisement operations; four bytes each follow, then four
+    // for the ciphertext step and four for the confirmation step, then raw
+    // bytes for the parsers. Operation byte: source in the low three bits
+    // (0 sensor 1, 1 sensor 3, 2 the sensor's own, 3 and 4 a second key of
+    // sensor 1 or 3), change in bits 3 and 4 (1 one byte, 2 length, 3
+    // relabel or raw).
+    let op = |source: u8, change: u8, a: u8, b: u8, c: u8| [source | change << 3, a, b, c];
+    let plain = |source: u8| op(source, 0, 0, 0, 0);
+    type Op = [u8; 4];
+    let seeds: [(&str, Vec<Op>, Op, Op); 12] = [
+        ("complete", vec![plain(0), plain(1)], plain(0), plain(0)),
+        ("reversed", vec![plain(1), plain(0)], plain(0), plain(0)),
+        (
+            "reflected-own",
+            vec![plain(2), plain(0), plain(2), plain(1)],
+            plain(0),
+            plain(0),
+        ),
+        (
+            "repeat",
+            vec![plain(0), plain(0), plain(1)],
+            plain(0),
+            plain(0),
+        ),
+        (
+            "second-key-after",
+            vec![plain(0), plain(3), plain(1)],
+            plain(0),
+            plain(0),
+        ),
+        ("split-view", vec![plain(3), plain(1)], plain(0), plain(0)),
+        (
+            "split-view-high",
+            vec![plain(0), plain(4)],
+            plain(0),
+            plain(0),
+        ),
+        (
+            "changed-advert",
+            vec![plain(0), op(1, 1, 1, 44, 7), plain(1)],
+            plain(0),
+            plain(0),
+        ),
+        (
+            "relabelled-advert",
+            vec![plain(0), op(1, 3, 1, 0, 0), plain(1)],
+            plain(0),
+            plain(0),
+        ),
+        (
+            "truncated-advert",
+            vec![plain(0), op(1, 2, 12, 157, 0)],
+            plain(0),
+            plain(0),
+        ),
+        (
+            "changed-ciphertext",
+            vec![plain(0), plain(1)],
+            op(0, 1, 0, 40, 1),
+            plain(0),
+        ),
+        (
+            "changed-confirmation",
+            vec![plain(0), plain(1)],
+            plain(0),
+            op(0, 1, 0, 20, 1),
+        ),
+    ];
+    for (name, adverts, ciphertext, confirmation) in seeds {
+        let mut seed = vec![adverts.len() as u8];
+        seed.extend(adverts.iter().flatten());
+        seed.extend_from_slice(&ciphertext);
+        seed.extend_from_slice(&confirmation);
+        seed.extend_from_slice(&[0x5a; 41]);
+        write("fuzz_core_mask_keys", name, &seed)?;
+    }
+
     println!("fuzz seeds written under {}", root.display());
     Ok(())
 }

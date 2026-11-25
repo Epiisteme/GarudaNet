@@ -145,6 +145,12 @@ pub struct Aggregator {
     echo_senders: BTreeSet<NodeId>,
     releases: BTreeMap<NodeId, UnmaskRelease>,
     faults: Vec<ShareFault>,
+    /// For each dealer, the participants that reported its share pair as
+    /// missing or invalid in the current epoch.
+    complaints: BTreeMap<NodeId, BTreeSet<NodeId>>,
+    complainants: BTreeSet<NodeId>,
+    /// Members whose deals are refused until they are released.
+    quarantined: BTreeSet<NodeId>,
 }
 
 impl Aggregator {
@@ -179,13 +185,18 @@ impl Aggregator {
             echo_senders: BTreeSet::new(),
             releases: BTreeMap::new(),
             faults: Vec::new(),
+            complaints: BTreeMap::new(),
+            complainants: BTreeSet::new(),
+            quarantined: BTreeSet::new(),
         })
     }
 
     /// Restores an aggregator whose last advertised epoch was `last_epoch`
     /// and whose accumulator chain stood at `previous_chain`. Both must come
     /// from durable storage. A restarted aggregator that began again at
-    /// epoch 0 would advertise epochs it has already used.
+    /// epoch 0 would advertise epochs it has already used. Quarantines are
+    /// operator decisions held in memory: the caller applies them again
+    /// after a restart.
     pub fn resume(
         cluster: u8,
         generation: u32,
@@ -230,6 +241,139 @@ impl Aggregator {
         &self.faults
     }
 
+    fn check_complaints(&self, holder: NodeId, dealers: &BTreeSet<NodeId>) -> Result<()> {
+        if self.state != AggregatorState::Collecting {
+            return Err(Error::InvalidState);
+        }
+        if !self.participants.contains(&holder)
+            || dealers.contains(&holder)
+            || !dealers.is_subset(&self.participants)
+        {
+            return Err(Error::RosterMismatch);
+        }
+        if self.complainants.contains(&holder) {
+            return Err(Error::DuplicateId);
+        }
+        Ok(())
+    }
+
+    /// Records which dealers' share pairs `holder` reports as missing or
+    /// invalid. A sealed pair is readable only by its holder, so the
+    /// aggregator cannot check a complaint; it records who said what. One
+    /// report per participant and epoch.
+    pub fn record_complaints(&mut self, holder: NodeId, dealers: &BTreeSet<NodeId>) -> Result<()> {
+        self.check_complaints(holder, dealers)?;
+        self.complainants.insert(holder);
+        for dealer in dealers {
+            self.complaints.entry(*dealer).or_default().insert(holder);
+        }
+        Ok(())
+    }
+
+    /// Round 2 for a masked input that carries a complaint. Both are
+    /// recorded or neither: a masked input under an invalid complaint is
+    /// not an accepted input.
+    pub fn submit_with_complaints(
+        &mut self,
+        submission: Submission,
+        dealers: &BTreeSet<NodeId>,
+    ) -> Result<()> {
+        let holder = submission.node;
+        self.check_complaints(holder, dealers)?;
+        self.submit(submission)?;
+        self.record_complaints(holder, dealers)
+    }
+
+    /// Complaints of the current epoch: for each dealer, who reported it.
+    pub fn deal_complaints(&self) -> &BTreeMap<NodeId, BTreeSet<NodeId>> {
+        &self.complaints
+    }
+
+    /// The number of faulty sensors the attribution rule assumes at most:
+    /// the collusion bound of the roster, `2t - n - 1`, and at least one.
+    pub fn fault_bound(&self) -> usize {
+        crate::aggregation::collusion_bound(self.members.len(), self.threshold).max(1)
+    }
+
+    /// Holders that reported more dealers than [`fault_bound`]
+    /// (Self::fault_bound) allows to be faulty. If the assumption holds,
+    /// such a holder is itself faulty, and its reports are set aside.
+    pub fn suspect_holders(&self) -> BTreeSet<NodeId> {
+        let bound = self.fault_bound();
+        let mut reported: BTreeMap<NodeId, usize> = BTreeMap::new();
+        for holders in self.complaints.values() {
+            for holder in holders {
+                *reported.entry(*holder).or_default() += 1;
+            }
+        }
+        reported
+            .into_iter()
+            .filter(|(_, dealers)| *dealers > bound)
+            .map(|(holder, _)| holder)
+            .collect()
+    }
+
+    /// Dealers reported by more holders than [`fault_bound`]
+    /// (Self::fault_bound) allows to be faulty, not counting the
+    /// [`suspect_holders`](Self::suspect_holders). If at most that many
+    /// sensors are faulty, an honest holder could not use the dealer's
+    /// share pair, so the dealer is faulty or its traffic was corrupted on
+    /// the way. A complaint that stays below the bound is not resolved
+    /// either way: the dealer, the holder or the relay may be at fault, and
+    /// it remains in [`deal_complaints`](Self::deal_complaints). With more
+    /// faulty sensors than the bound an honest dealer can be framed. The
+    /// result is evidence for an operator, not a proof.
+    pub fn suspect_dealers(&self) -> BTreeSet<NodeId> {
+        let bound = self.fault_bound();
+        let set_aside = self.suspect_holders();
+        self.complaints
+            .iter()
+            .filter(|(_, holders)| holders.difference(&set_aside).count() > bound)
+            .map(|(dealer, _)| *dealer)
+            .collect()
+    }
+
+    /// Gives up the current epoch. Nothing is released, and the next epoch
+    /// may be advertised. Use it when finalisation cannot reach the
+    /// threshold, for example after a dealer's shares proved unusable.
+    pub fn abort_epoch(&mut self) {
+        if self.state != AggregatorState::Idle && self.state != AggregatorState::Finalized {
+            self.releases.clear();
+            self.state = AggregatorState::Failed;
+        }
+    }
+
+    /// Refuses the member's deals from now on, so that it is not a
+    /// participant: in the current epoch if it has not dealt yet, and in
+    /// every later one. A deal already accepted stays. The roster and the
+    /// pairwise roots are unchanged. Refused if fewer members than the
+    /// threshold would remain able to deal.
+    pub fn quarantine(&mut self, node: NodeId) -> Result<()> {
+        if !self.members.contains(&node) {
+            return Err(Error::RosterMismatch);
+        }
+        if !self.quarantined.contains(&node) {
+            let remaining = self.members.len() - self.quarantined.len() - 1;
+            if remaining < self.threshold {
+                return Err(Error::Threshold {
+                    got: remaining,
+                    required: self.threshold,
+                });
+            }
+        }
+        self.quarantined.insert(node);
+        Ok(())
+    }
+
+    /// Lifts a quarantine.
+    pub fn release_quarantine(&mut self, node: NodeId) {
+        self.quarantined.remove(&node);
+    }
+
+    pub fn quarantined(&self) -> &BTreeSet<NodeId> {
+        &self.quarantined
+    }
+
     fn roster(&self) -> Result<&SurvivorRoster> {
         self.signed_roster
             .as_ref()
@@ -257,6 +401,8 @@ impl Aggregator {
         self.echo_senders.clear();
         self.releases.clear();
         self.faults.clear();
+        self.complaints.clear();
+        self.complainants.clear();
         self.state = AggregatorState::Advertised;
         Ok(self.context())
     }
@@ -270,6 +416,9 @@ impl Aggregator {
             return Err(Error::RosterMismatch);
         }
         deal.validate(&self.members)?;
+        if self.quarantined.contains(&deal.dealer) {
+            return Err(Error::Quarantined);
+        }
         if self.deals.contains_key(&deal.dealer) {
             return Err(Error::DuplicateId);
         }

@@ -1,0 +1,1840 @@
+//! Allocation-free sensor side of pairwise mask-key establishment.
+//!
+//! The aggregation rounds need one secret per pair of sensors that the
+//! gateway does not know. For one mask-key generation each sensor publishes
+//! a fresh ML-KEM-512 public key signed with its ML-DSA identity. For every
+//! pair, the sensor with the lower identifier encapsulates to the other's
+//! key and signs the digests of all its ciphertexts; the recipient verifies
+//! that signature before it decapsulates and answers with a
+//! key-confirmation tag. Both ends derive the pairwise root over a
+//! transcript that binds the cluster, the generation, both certificates,
+//! the full set of advertised keys and the ciphertext.
+//!
+//! The host reference is `backend/src/mask_keys.rs`. This module runs the
+//! sensor side over byte buffers and fixed arrays. It never holds a secret:
+//! the ML-KEM key, the shared secrets and the roots stay behind
+//! [`MaskKeyStore`], and the peers' verified keys come from
+//! [`PeerDirectory`]. Advertisements are processed one at a time, in any
+//! order, and a peer's 800-byte key is not kept: the sensor encapsulates to
+//! it at once and keeps a 32-byte digest.
+//!
+//! `backend/tests/core_mask_keys.rs` runs this state machine against host
+//! sensors with ML-KEM-512 and ML-DSA, and then runs aggregation epochs on
+//! the roots it produces.
+
+use ascon_hash::{AsconHash256, Digest as _};
+use zeroize::Zeroize;
+
+use crate::{
+    DIGEST_BYTES, Digest, Error, JoinSignatures, MAX_MEMBERS, ML_DSA_44_SIGNATURE_BYTES,
+    ML_KEM_512_CIPHERTEXT_BYTES, ML_KEM_512_PUBLIC_KEY_BYTES, PairwiseRoots, Result, hash,
+    secagg::{KDF_LABEL, MAC_LABEL, bit, contains, ct_eq, ids, valid_id, xof_keyed},
+};
+
+const SCOPE_BYTES: usize = 5;
+const ADVERT_FIXED_BYTES: usize = 2 + SCOPE_BYTES + ML_KEM_512_PUBLIC_KEY_BYTES + 2;
+const BUNDLE_HEADER_BYTES: usize = 2 + SCOPE_BYTES + 1;
+const BUNDLE_ENTRY_BYTES: usize = 2 + ML_KEM_512_CIPHERTEXT_BYTES;
+const DIGEST_ENTRY_BYTES: usize = 2 + DIGEST_BYTES;
+const DELIVERY_FIXED_BYTES: usize = 2 + 2 + SCOPE_BYTES + ML_KEM_512_CIPHERTEXT_BYTES + 1;
+
+/// A sensor's signed generation key: node, scope, key, ML-DSA-44 signature.
+pub const MASK_KEY_ADVERT_BYTES: usize = ADVERT_FIXED_BYTES + ML_DSA_44_SIGNATURE_BYTES;
+/// Sender, recipient, scope, confirmation tag.
+pub const MASK_KEY_CONFIRM_BYTES: usize = 2 + 2 + SCOPE_BYTES + DIGEST_BYTES;
+
+/// Encoded length of the bundle a sensor sends to `recipients` higher peers.
+pub const fn mask_key_bundle_len(recipients: usize) -> usize {
+    BUNDLE_HEADER_BYTES + recipients * BUNDLE_ENTRY_BYTES + 2 + ML_DSA_44_SIGNATURE_BYTES
+}
+
+/// Encoded length of a delivery cut from a bundle with `digests` entries.
+pub const fn mask_key_delivery_len(digests: usize) -> usize {
+    DELIVERY_FIXED_BYTES + digests * DIGEST_ENTRY_BYTES + 2 + ML_DSA_44_SIGNATURE_BYTES
+}
+
+/// The largest delivery a sensor can receive.
+pub const MAX_MASK_KEY_DELIVERY_BYTES: usize = mask_key_delivery_len(MAX_MEMBERS - 1);
+
+const ADVERT_LABEL: &[u8] = b"EPICWSN-v1/mask-key-advert";
+const BUNDLE_LABEL: &[u8] = b"EPICWSN-v1/mask-key-bundle";
+const ADVERTS_LABEL: &[u8] = b"EPICWSN-v1/mask-key-adverts";
+const PUBLIC_LABEL: &[u8] = b"EPICWSN-v1/mask-key-public";
+const CIPHERTEXT_LABEL: &[u8] = b"EPICWSN-v1/mask-key-ciphertext";
+const TRANSCRIPT_LABEL: &[u8] = b"EPICWSN-v1/mask-key-transcript";
+const CONFIRM_LABEL: &[u8] = b"mask-key-confirm";
+const EXTRACT_LABEL: &[u8] = b"EPICWSN-v1/extract";
+const EXPAND_LABEL: &[u8] = b"EPICWSN-v1/expand";
+const MASK_SEED_LABEL: &[u8] = b"mask-seed";
+
+/// PA-verified sensor certificates of one cluster, as a device stores them:
+/// the verifying key and the certificate digest of every roster member. The
+/// directory fixes the roster of a generation. How it reaches the device,
+/// at provisioning or over the air, is outside this crate.
+pub trait PeerDirectory {
+    /// Bitmap of the roster, the owner included; bit `id - 1` stands for `id`.
+    fn members(&self) -> u64;
+    /// ML-DSA verifying key from the member's verified certificate.
+    fn verifying_key(&self, node: u16) -> Result<&[u8]>;
+    /// Ascon-Hash256 of `"EPICWSN-v1/certificate-digest"` and the member's
+    /// encoded certificate.
+    fn certificate_digest(&self, node: u16) -> Result<Digest>;
+}
+
+/// Protected boundary for one mask-key generation. The ML-KEM decapsulation
+/// key, every shared secret and every pairwise root stay behind it; this
+/// crate sees public keys, ciphertexts and digests only.
+///
+/// A root is first *staged*: derived from a pending shared secret with
+/// [`derive_pairwise_root`] and kept apart from the roots that
+/// [`PairwiseRoots`] exposes. A staged root serves key confirmation and
+/// nothing else. [`SensorMaskKeys::finish`] commits the staged roots once
+/// every pair is confirmed and the generation key is destroyed; until then
+/// [`PairwiseRoots::peers`] of the store reports none of them, so an
+/// aggregation round cannot be started on a partial or unconfirmed set.
+pub trait MaskKeyStore: PairwiseRoots {
+    /// Generates the generation's ML-KEM-512 key pair and exports the
+    /// public key.
+    fn generate_mask_key(
+        &mut self,
+        public_key: &mut [u8; ML_KEM_512_PUBLIC_KEY_BYTES],
+    ) -> Result<()>;
+
+    /// Encapsulates to a peer's verified public key, writes the ciphertext
+    /// and keeps the shared secret pending for that peer.
+    fn encapsulate_to(
+        &mut self,
+        peer: u16,
+        peer_public_key: &[u8; ML_KEM_512_PUBLIC_KEY_BYTES],
+        ciphertext: &mut [u8; ML_KEM_512_CIPHERTEXT_BYTES],
+    ) -> Result<()>;
+
+    /// Decapsulates a peer's ciphertext with the generation key and keeps
+    /// the shared secret pending for that peer.
+    fn decapsulate_from(
+        &mut self,
+        peer: u16,
+        ciphertext: &[u8; ML_KEM_512_CIPHERTEXT_BYTES],
+    ) -> Result<()>;
+
+    /// Derives the root shared with `peer` from the pending secret and the
+    /// transcript, keeps it staged, and erases the pending secret. A root
+    /// staged earlier for the same peer is replaced. A staged root is not
+    /// visible through [`PairwiseRoots`].
+    fn stage_root(&mut self, peer: u16, transcript: &Digest, low: u16, high: u16) -> Result<()>;
+
+    /// Ascon-XOF128 over the staged root shared with `peer` followed by
+    /// `parts`. Used for key confirmation only.
+    fn derive_staged(&mut self, peer: u16, parts: &[&[u8]], output: &mut [u8]) -> Result<()>;
+
+    /// Makes every staged root available through [`PairwiseRoots`], all or
+    /// none.
+    fn commit_roots(&mut self) -> Result<()>;
+
+    /// Destroys every staged root.
+    fn discard_staged_roots(&mut self) -> Result<()>;
+
+    /// Destroys the generation key and every pending secret.
+    fn erase_mask_key(&mut self) -> Result<()>;
+    fn mask_key_erased(&self) -> Result<bool>;
+}
+
+/// Staged roots of a software [`MaskKeyStore`], for up to `M` member
+/// identifiers: the reference for the staging rule and the host-test
+/// stand-in. A port with a secure partition stages inside the partition.
+pub struct StagedRoots<const M: usize> {
+    present: u64,
+    roots: [[u8; 32]; M],
+}
+
+impl<const M: usize> Default for StagedRoots<M> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const M: usize> StagedRoots<M> {
+    pub fn new() -> Self {
+        Self {
+            present: 0,
+            roots: [[0; 32]; M],
+        }
+    }
+
+    /// Bitmap of the peers a root is staged for.
+    pub fn peers(&self) -> u64 {
+        self.present
+    }
+
+    /// Stages the root shared with `peer`, replacing an earlier one.
+    pub fn stage(&mut self, peer: u16, root: &[u8; 32]) -> Result<()> {
+        if !valid_id(peer) || usize::from(peer) > M {
+            return Err(Error::InvalidConfiguration);
+        }
+        self.roots[usize::from(peer) - 1] = *root;
+        self.present |= bit(peer);
+        Ok(())
+    }
+
+    pub fn derive(&self, peer: u16, parts: &[&[u8]], output: &mut [u8]) -> Result<()> {
+        if !contains(self.present, peer) {
+            return Err(Error::Roster);
+        }
+        xof_keyed(&self.roots[usize::from(peer) - 1], parts, output);
+        Ok(())
+    }
+
+    /// Moves every staged root into `table`. Nothing is moved if the table
+    /// already holds a root for one of the peers or cannot hold one.
+    pub fn commit(&mut self, table: &mut crate::RootTable<M>) -> Result<()> {
+        if table.peers() & self.present != 0 {
+            return Err(Error::Duplicate);
+        }
+        if contains(self.present, table.node()) {
+            return Err(Error::InvalidConfiguration);
+        }
+        for peer in ids(self.present) {
+            table.install(peer, &self.roots[usize::from(peer) - 1])?;
+        }
+        self.discard();
+        Ok(())
+    }
+
+    pub fn discard(&mut self) {
+        self.roots.zeroize();
+        self.present = 0;
+    }
+}
+
+impl<const M: usize> Drop for StagedRoots<M> {
+    fn drop(&mut self) {
+        self.roots.zeroize();
+    }
+}
+
+/// The pairwise root of sensors `left` and `right` from an ML-KEM shared
+/// secret and the establishment transcript, as on the host. A
+/// [`MaskKeyStore`] calls this inside its boundary.
+pub fn derive_pairwise_root(
+    shared_secret: &[u8],
+    transcript: &Digest,
+    left: u16,
+    right: u16,
+) -> [u8; 32] {
+    let (first, second) = if left < right {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    let mut context = [0u8; 4];
+    context[..2].copy_from_slice(&first.to_le_bytes());
+    context[2..].copy_from_slice(&second.to_le_bytes());
+    let mut prk = [0u8; 32];
+    xof_keyed(shared_secret, &[EXTRACT_LABEL, transcript], &mut prk);
+    let mut root = [0u8; 32];
+    xof_keyed(&prk, &[EXPAND_LABEL, MASK_SEED_LABEL, &context], &mut root);
+    prk.zeroize();
+    root
+}
+
+fn scope(cluster: u8, generation: u32) -> [u8; SCOPE_BYTES] {
+    let mut out = [0u8; SCOPE_BYTES];
+    out[0] = cluster;
+    out[1..].copy_from_slice(&generation.to_le_bytes());
+    out
+}
+
+fn u16_at(bytes: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([bytes[at], bytes[at + 1]])
+}
+
+/// What an accepted advertisement did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdvertOutcome {
+    /// This sensor's own advertisement, reflected unmodified by the relay.
+    /// Nothing changed.
+    Own,
+    /// More advertisements are needed.
+    Pending,
+    /// Every peer has advertised. The bundle buffer now holds an encoded
+    /// bundle of this length to send; zero for the highest-numbered sensor,
+    /// which encapsulates to nobody.
+    Complete { bundle_len: usize },
+}
+
+/// One sensor's side of pairwise mask-key establishment for one generation,
+/// for member identifiers up to `M`.
+///
+/// The order of calls is [`begin`](Self::begin), one
+/// [`accept_advert`](Self::accept_advert) per peer,
+/// [`accept_delivery`](Self::accept_delivery) for every lower peer and
+/// [`accept_confirm`](Self::accept_confirm) for every higher peer in any
+/// order, then [`finish`](Self::finish). Until `finish` returns the roots
+/// are staged behind the store and invisible to aggregation: only then has
+/// every peer this sensor encapsulated to confirmed the key, and only then
+/// is the generation key destroyed.
+///
+/// A failure of the store or of the signature service while the bundle is
+/// being completed is fatal for the generation. Every later call returns
+/// [`Error::InvalidState`] until [`abort`](Self::abort), which destroys the
+/// generation key and the staged roots; the cluster then runs the
+/// generation again. The state machine holds no secret, so dropping it
+/// leaks nothing; a device that resets mid-establishment finds no committed
+/// root, and the next [`begin`](Self::begin) discards what was staged.
+pub struct SensorMaskKeys<const M: usize> {
+    id: u16,
+    cluster: u8,
+    generation: u32,
+    members: u64,
+    own_key_hash: Digest,
+    /// Digest of each peer's advertised key, at index `id - 1`.
+    key_hashes: [Digest; M],
+    advertised: u64,
+    advert_digest: Option<Digest>,
+    /// Transcript of each pair this sensor encapsulated for, kept until the
+    /// peer confirms.
+    transcripts: [Digest; M],
+    awaiting_confirm: u64,
+    rooted: u64,
+    /// Recipient and ciphertext digest of each bundle entry, as signed.
+    signed_digests: [[u8; DIGEST_ENTRY_BYTES]; M],
+    /// Finished or aborted.
+    closed: bool,
+    /// Completion failed part-way; only `abort` is accepted.
+    failed: bool,
+}
+
+impl<const M: usize> SensorMaskKeys<M> {
+    const CHECK: () = assert!(M >= 2 && M <= MAX_MEMBERS);
+
+    fn higher(&self) -> u64 {
+        self.members & !(bit(self.id) | (bit(self.id) - 1))
+    }
+
+    /// Number of peers this sensor encapsulates to.
+    pub fn bundle_recipients(&self) -> usize {
+        self.higher().count_ones() as usize
+    }
+
+    /// Encoded length of this sensor's bundle; zero if it sends none.
+    pub fn bundle_len(&self) -> usize {
+        match self.bundle_recipients() {
+            0 => 0,
+            recipients => mask_key_bundle_len(recipients),
+        }
+    }
+
+    pub fn id(&self) -> u16 {
+        self.id
+    }
+
+    pub fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    /// Generates this sensor's generation key inside the store and writes
+    /// its signed advertisement into `advert`. Returns the state machine and
+    /// the advertisement's length. The store must belong to this sensor,
+    /// cluster and generation and must hold no root yet.
+    pub fn begin<D, K, S>(
+        directory: &D,
+        store: &mut K,
+        signatures: &mut S,
+        advert: &mut [u8],
+    ) -> Result<(Self, usize)>
+    where
+        D: PeerDirectory,
+        K: MaskKeyStore,
+        S: JoinSignatures,
+    {
+        let () = Self::CHECK;
+        let id = store.node();
+        let members = directory.members();
+        if !valid_id(id) || !contains(members, id) || members.count_ones() < 2 {
+            return Err(Error::Roster);
+        }
+        if M < MAX_MEMBERS && members >> M != 0 {
+            return Err(Error::Capacity);
+        }
+        if store.peers() != 0 {
+            return Err(Error::InvalidState);
+        }
+        let advert = advert
+            .get_mut(..MASK_KEY_ADVERT_BYTES)
+            .ok_or(Error::Capacity)?;
+        let cluster = store.cluster();
+        let generation = store.generation();
+        let scope = scope(cluster, generation);
+        // What an interrupted attempt left staged is not a root.
+        store.discard_staged_roots()?;
+        let mut public_key = [0u8; ML_KEM_512_PUBLIC_KEY_BYTES];
+        store.generate_mask_key(&mut public_key)?;
+        advert[..2].copy_from_slice(&id.to_le_bytes());
+        advert[2..7].copy_from_slice(&scope);
+        advert[7..7 + ML_KEM_512_PUBLIC_KEY_BYTES].copy_from_slice(&public_key);
+        let signed = signatures.sign(
+            &[
+                ADVERT_LABEL,
+                &scope,
+                &id.to_le_bytes(),
+                &(ML_KEM_512_PUBLIC_KEY_BYTES as u32).to_le_bytes(),
+                &public_key,
+            ],
+            &mut advert[ADVERT_FIXED_BYTES..],
+        );
+        let signature_len = match signed {
+            Ok(len) if len <= ML_DSA_44_SIGNATURE_BYTES => len,
+            other => {
+                store.erase_mask_key()?;
+                if !store.mask_key_erased()? {
+                    return Err(Error::KeyErasure);
+                }
+                return Err(other.err().unwrap_or(Error::Capacity));
+            }
+        };
+        advert[ADVERT_FIXED_BYTES - 2..ADVERT_FIXED_BYTES]
+            .copy_from_slice(&(signature_len as u16).to_le_bytes());
+        Ok((
+            Self {
+                id,
+                cluster,
+                generation,
+                members,
+                own_key_hash: hash(&[PUBLIC_LABEL, &public_key]),
+                key_hashes: [[0; DIGEST_BYTES]; M],
+                advertised: 0,
+                advert_digest: None,
+                transcripts: [[0; DIGEST_BYTES]; M],
+                awaiting_confirm: 0,
+                rooted: 0,
+                signed_digests: [[0; DIGEST_ENTRY_BYTES]; M],
+                closed: false,
+                failed: false,
+            },
+            ADVERT_FIXED_BYTES + signature_len,
+        ))
+    }
+
+    fn check_owner<K: MaskKeyStore>(&self, store: &K) -> Result<()> {
+        if store.node() != self.id
+            || store.cluster() != self.cluster
+            || store.generation() != self.generation
+        {
+            return Err(Error::InvalidState);
+        }
+        Ok(())
+    }
+
+    fn check_store<K: MaskKeyStore>(&self, store: &K) -> Result<()> {
+        if self.closed || self.failed {
+            return Err(Error::InvalidState);
+        }
+        self.check_owner(store)
+    }
+
+    fn transcript<D: PeerDirectory>(
+        &self,
+        directory: &D,
+        advert_digest: &Digest,
+        low: u16,
+        high: u16,
+        ciphertext: &[u8],
+    ) -> Result<Digest> {
+        Ok(hash(&[
+            TRANSCRIPT_LABEL,
+            &scope(self.cluster, self.generation),
+            &low.to_le_bytes(),
+            &high.to_le_bytes(),
+            &directory.certificate_digest(low)?,
+            &directory.certificate_digest(high)?,
+            advert_digest,
+            &hash(&[CIPHERTEXT_LABEL, ciphertext]),
+        ]))
+    }
+
+    /// Verifies one peer's advertisement. If the peer has a higher
+    /// identifier, encapsulates to its key at once and writes the ciphertext
+    /// into its slot of `bundle`, which must be [`bundle_len`](Self::bundle_len)
+    /// bytes and must be the same buffer in every call. When the last peer
+    /// has advertised, the roots this sensor encapsulated for are staged,
+    /// the bundle is signed, and its length is returned. If the store or
+    /// the signature service fails at that point the generation is lost:
+    /// see the type's documentation.
+    ///
+    /// The set must be complete before anything is derived: a relay cannot
+    /// shrink the roster by withholding an advertisement. A reflected copy
+    /// of this sensor's own advertisement is accepted, at any time, if it
+    /// is unmodified.
+    pub fn accept_advert<D, K, S>(
+        &mut self,
+        advert: &[u8],
+        directory: &D,
+        store: &mut K,
+        signatures: &mut S,
+        bundle: &mut [u8],
+    ) -> Result<AdvertOutcome>
+    where
+        D: PeerDirectory,
+        K: MaskKeyStore,
+        S: JoinSignatures,
+    {
+        self.check_store(store)?;
+        let bundle_len = self.bundle_len();
+        let bundle = bundle.get_mut(..bundle_len).ok_or(Error::Capacity)?;
+        if advert.len() < ADVERT_FIXED_BYTES
+            || advert.len()
+                != ADVERT_FIXED_BYTES + usize::from(u16_at(advert, ADVERT_FIXED_BYTES - 2))
+        {
+            return Err(Error::Malformed);
+        }
+        let node = u16_at(advert, 0);
+        let scope = scope(self.cluster, self.generation);
+        if advert[2..7] != scope || !contains(self.members, node) {
+            return Err(Error::Roster);
+        }
+        let public_key: &[u8; ML_KEM_512_PUBLIC_KEY_BYTES] = advert
+            [7..7 + ML_KEM_512_PUBLIC_KEY_BYTES]
+            .try_into()
+            .map_err(|_| Error::Malformed)?;
+        let key_hash = hash(&[PUBLIC_LABEL, public_key]);
+        if node == self.id {
+            // A relay that broadcasts every advertisement also returns this
+            // sensor's own, at any time. It is harmless if unmodified.
+            return if key_hash == self.own_key_hash {
+                Ok(AdvertOutcome::Own)
+            } else {
+                Err(Error::Authentication)
+            };
+        }
+        if self.advert_digest.is_some() {
+            return Err(Error::InvalidState);
+        }
+        if contains(self.advertised, node) {
+            return Err(Error::Duplicate);
+        }
+        signatures
+            .verify(
+                directory.verifying_key(node)?,
+                &[
+                    ADVERT_LABEL,
+                    &scope,
+                    &node.to_le_bytes(),
+                    &(ML_KEM_512_PUBLIC_KEY_BYTES as u32).to_le_bytes(),
+                    public_key,
+                ],
+                &advert[ADVERT_FIXED_BYTES..],
+            )
+            .map_err(|_| Error::Authentication)?;
+        if node > self.id {
+            let rank = (self.higher() & (bit(node) - 1)).count_ones() as usize;
+            let entry = BUNDLE_HEADER_BYTES + rank * BUNDLE_ENTRY_BYTES;
+            bundle[entry..entry + 2].copy_from_slice(&node.to_le_bytes());
+            let ciphertext: &mut [u8; ML_KEM_512_CIPHERTEXT_BYTES] = (&mut bundle
+                [entry + 2..entry + BUNDLE_ENTRY_BYTES])
+                .try_into()
+                .map_err(|_| Error::Capacity)?;
+            store.encapsulate_to(node, public_key, ciphertext)?;
+        }
+        self.key_hashes[usize::from(node) - 1] = key_hash;
+        self.advertised |= bit(node);
+        if self.advertised != self.members & !bit(self.id) {
+            return Ok(AdvertOutcome::Pending);
+        }
+        let outcome = self.complete_adverts(directory, store, signatures, bundle);
+        if outcome.is_err() {
+            // Roots may be staged for some peers and the bundle is unsigned:
+            // neither delivering nor confirming may go on from here.
+            self.failed = true;
+        }
+        outcome
+    }
+
+    fn complete_adverts<D, K, S>(
+        &mut self,
+        directory: &D,
+        store: &mut K,
+        signatures: &mut S,
+        bundle: &mut [u8],
+    ) -> Result<AdvertOutcome>
+    where
+        D: PeerDirectory,
+        K: MaskKeyStore,
+        S: JoinSignatures,
+    {
+        let id = self.id;
+        let scope = scope(self.cluster, self.generation);
+        // The digest of the whole advertisement set, in roster order. Both
+        // ends of every pair must have seen the same set of keys.
+        let mut hasher = AsconHash256::new();
+        hasher.update(ADVERTS_LABEL);
+        hasher.update(scope);
+        for member in ids(self.members) {
+            hasher.update(member.to_le_bytes());
+            hasher.update(if member == id {
+                &self.own_key_hash
+            } else {
+                &self.key_hashes[usize::from(member) - 1]
+            });
+        }
+        let advert_digest: Digest = hasher.finalize().into();
+        self.advert_digest = Some(advert_digest);
+
+        let recipients = self.bundle_recipients();
+        if recipients == 0 {
+            return Ok(AdvertOutcome::Complete { bundle_len: 0 });
+        }
+        bundle[..2].copy_from_slice(&id.to_le_bytes());
+        bundle[2..7].copy_from_slice(&scope);
+        bundle[7] = recipients as u8;
+        for (rank, peer) in ids(self.higher()).enumerate() {
+            let entry = BUNDLE_HEADER_BYTES + rank * BUNDLE_ENTRY_BYTES;
+            let ciphertext = &bundle[entry + 2..entry + BUNDLE_ENTRY_BYTES];
+            let transcript = self.transcript(directory, &advert_digest, id, peer, ciphertext)?;
+            store.stage_root(peer, &transcript, id, peer)?;
+            self.transcripts[usize::from(peer) - 1] = transcript;
+            self.awaiting_confirm |= bit(peer);
+            self.rooted |= bit(peer);
+            let signed = &mut self.signed_digests[rank];
+            signed[..2].copy_from_slice(&peer.to_le_bytes());
+            signed[2..].copy_from_slice(&hash(&[CIPHERTEXT_LABEL, ciphertext]));
+        }
+        let signature_at = BUNDLE_HEADER_BYTES + recipients * BUNDLE_ENTRY_BYTES + 2;
+        let signature_len = signatures.sign(
+            &[
+                BUNDLE_LABEL,
+                &scope,
+                &id.to_le_bytes(),
+                &advert_digest,
+                &[recipients as u8],
+                self.signed_digests[..recipients].as_flattened(),
+            ],
+            &mut bundle[signature_at..],
+        )?;
+        if signature_len > ML_DSA_44_SIGNATURE_BYTES {
+            return Err(Error::Capacity);
+        }
+        bundle[signature_at - 2..signature_at]
+            .copy_from_slice(&(signature_len as u16).to_le_bytes());
+        Ok(AdvertOutcome::Complete {
+            bundle_len: signature_at + signature_len,
+        })
+    }
+
+    /// Accepts the ciphertext a lower-numbered peer addressed to this
+    /// sensor and writes the key confirmation into `confirm`. The sender's
+    /// signature over its digest list is verified, against this sensor's
+    /// own view of the advertised keys, before the generation key is used.
+    pub fn accept_delivery<D, K, S>(
+        &mut self,
+        delivery: &[u8],
+        directory: &D,
+        store: &mut K,
+        signatures: &mut S,
+        confirm: &mut [u8; MASK_KEY_CONFIRM_BYTES],
+    ) -> Result<()>
+    where
+        D: PeerDirectory,
+        K: MaskKeyStore,
+        S: JoinSignatures,
+    {
+        self.check_store(store)?;
+        let advert_digest = self.advert_digest.ok_or(Error::InvalidState)?;
+        if delivery.len() < DELIVERY_FIXED_BYTES + 2 {
+            return Err(Error::Malformed);
+        }
+        let count = usize::from(delivery[DELIVERY_FIXED_BYTES - 1]);
+        let digests_end = DELIVERY_FIXED_BYTES + count * DIGEST_ENTRY_BYTES;
+        if count >= MAX_MEMBERS
+            || delivery.len() < digests_end + 2
+            || delivery.len() != digests_end + 2 + usize::from(u16_at(delivery, digests_end))
+        {
+            return Err(Error::Malformed);
+        }
+        let sender = u16_at(delivery, 0);
+        let recipient = u16_at(delivery, 2);
+        let scope = scope(self.cluster, self.generation);
+        if delivery[4..9] != scope
+            || recipient != self.id
+            || sender >= self.id
+            || !contains(self.members, sender)
+        {
+            return Err(Error::Roster);
+        }
+        if contains(self.rooted, sender) {
+            return Err(Error::Duplicate);
+        }
+        let ciphertext: &[u8; ML_KEM_512_CIPHERTEXT_BYTES] = delivery
+            [9..9 + ML_KEM_512_CIPHERTEXT_BYTES]
+            .try_into()
+            .map_err(|_| Error::Malformed)?;
+        let digests = &delivery[DELIVERY_FIXED_BYTES..digests_end];
+        let ciphertext_digest = hash(&[CIPHERTEXT_LABEL, ciphertext]);
+        let mut listed = 0;
+        let mut matches = false;
+        for entry in digests.chunks_exact(DIGEST_ENTRY_BYTES) {
+            if u16_at(entry, 0) == self.id {
+                listed += 1;
+                matches = entry[2..] == ciphertext_digest;
+            }
+        }
+        if listed != 1 || !matches {
+            return Err(Error::Authentication);
+        }
+        signatures
+            .verify(
+                directory.verifying_key(sender)?,
+                &[
+                    BUNDLE_LABEL,
+                    &scope,
+                    &sender.to_le_bytes(),
+                    &advert_digest,
+                    &[count as u8],
+                    digests,
+                ],
+                &delivery[digests_end + 2..],
+            )
+            .map_err(|_| Error::Authentication)?;
+        let transcript = self.transcript(directory, &advert_digest, sender, self.id, ciphertext)?;
+        // Nothing below leaves this state machine changed on failure: a
+        // repeated delivery decapsulates again and replaces the staged root.
+        store.decapsulate_from(sender, ciphertext)?;
+        store.stage_root(sender, &transcript, sender, self.id)?;
+        let tag = confirm_tag(store, sender, &transcript)?;
+        self.rooted |= bit(sender);
+        confirm[..2].copy_from_slice(&self.id.to_le_bytes());
+        confirm[2..4].copy_from_slice(&sender.to_le_bytes());
+        confirm[4..9].copy_from_slice(&scope);
+        confirm[9..].copy_from_slice(&tag);
+        Ok(())
+    }
+
+    /// Verifies key confirmation from a higher-numbered peer.
+    pub fn accept_confirm<K: MaskKeyStore>(&mut self, confirm: &[u8], store: &mut K) -> Result<()> {
+        self.check_store(store)?;
+        if confirm.len() != MASK_KEY_CONFIRM_BYTES {
+            return Err(Error::Malformed);
+        }
+        let sender = u16_at(confirm, 0);
+        if confirm[4..9] != scope(self.cluster, self.generation) || u16_at(confirm, 2) != self.id {
+            return Err(Error::Roster);
+        }
+        if !contains(self.awaiting_confirm, sender) {
+            return Err(Error::InvalidState);
+        }
+        let expected = confirm_tag(store, sender, &self.transcripts[usize::from(sender) - 1])?;
+        if !ct_eq(&expected, &confirm[9..]) {
+            return Err(Error::Authentication);
+        }
+        self.awaiting_confirm &= !bit(sender);
+        Ok(())
+    }
+
+    /// True once a root exists with every peer and every peer this sensor
+    /// encapsulated to has confirmed.
+    pub fn is_complete(&self) -> bool {
+        self.rooted == self.members & !bit(self.id) && self.awaiting_confirm == 0
+    }
+
+    /// Completes establishment: requires [`is_complete`](Self::is_complete),
+    /// destroys the generation key, checks that it is gone, and only then
+    /// commits the staged roots, which the store exposes for aggregation
+    /// from here on. If erasure fails nothing is committed, and `finish`
+    /// may be called again or the generation aborted.
+    pub fn finish<K: MaskKeyStore>(&mut self, store: &mut K) -> Result<()> {
+        self.check_store(store)?;
+        if !self.is_complete() {
+            return Err(Error::InvalidState);
+        }
+        store.erase_mask_key()?;
+        if !store.mask_key_erased()? {
+            return Err(Error::KeyErasure);
+        }
+        store.commit_roots()?;
+        self.closed = true;
+        Ok(())
+    }
+
+    /// Abandons establishment: destroys the staged roots and the generation
+    /// key. Accepted in every state before a successful `finish`, and again
+    /// after a failed attempt to abort.
+    pub fn abort<K: MaskKeyStore>(&mut self, store: &mut K) -> Result<()> {
+        self.check_owner(store)?;
+        if self.closed && !self.failed {
+            return Err(Error::InvalidState);
+        }
+        self.closed = true;
+        self.failed = true;
+        store.discard_staged_roots()?;
+        store.erase_mask_key()?;
+        if !store.mask_key_erased()? {
+            return Err(Error::KeyErasure);
+        }
+        Ok(())
+    }
+}
+
+/// Key-confirmation tag over the transcript, under a key derived from the
+/// staged pairwise root inside the store.
+fn confirm_tag<K: MaskKeyStore>(store: &mut K, peer: u16, transcript: &Digest) -> Result<Digest> {
+    let mut key = [0u8; 32];
+    store.derive_staged(
+        peer,
+        &[KDF_LABEL, &[CONFIRM_LABEL.len() as u8], CONFIRM_LABEL],
+        &mut key,
+    )?;
+    let tag = hash(&[
+        MAC_LABEL,
+        &key,
+        &[CONFIRM_LABEL.len() as u8],
+        CONFIRM_LABEL,
+        transcript,
+    ]);
+    key.zeroize();
+    Ok(tag)
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use crate::RootTable;
+
+    /// A toy key-encapsulation mechanism for the core's own tests: correct,
+    /// deterministic and not secure. The host suite uses ML-KEM-512.
+    pub struct ToyStore<const M: usize> {
+        pub table: RootTable<M>,
+        seed: u8,
+        counter: u8,
+        secret: Option<[u8; 32]>,
+        pending: [Option<[u8; 32]>; M],
+        pub staged: StagedRoots<M>,
+        pub erase_works: bool,
+        /// Fault injection: staging the root of this peer fails.
+        pub fail_stage_for: Option<u16>,
+        /// Fault injection: the next derivation from a staged root fails.
+        pub fail_derive_once: bool,
+    }
+
+    fn public_of(secret: &[u8; 32]) -> [u8; ML_KEM_512_PUBLIC_KEY_BYTES] {
+        let mut public = [0u8; ML_KEM_512_PUBLIC_KEY_BYTES];
+        xof_keyed(secret, &[b"toy-public"], &mut public);
+        public
+    }
+
+    impl<const M: usize> ToyStore<M> {
+        pub fn new(cluster: u8, generation: u32, node: u16) -> Self {
+            Self {
+                table: RootTable::new(cluster, generation, node).unwrap(),
+                seed: node as u8,
+                counter: 0,
+                secret: None,
+                pending: [None; M],
+                staged: StagedRoots::new(),
+                erase_works: true,
+                fail_stage_for: None,
+                fail_derive_once: false,
+            }
+        }
+    }
+
+    impl<const M: usize> PairwiseRoots for ToyStore<M> {
+        fn cluster(&self) -> u8 {
+            self.table.cluster()
+        }
+        fn generation(&self) -> u32 {
+            self.table.generation()
+        }
+        fn node(&self) -> u16 {
+            self.table.node()
+        }
+        fn peers(&self) -> u64 {
+            self.table.peers()
+        }
+        fn derive(&mut self, peer: u16, parts: &[&[u8]], output: &mut [u8]) -> Result<()> {
+            self.table.derive(peer, parts, output)
+        }
+    }
+
+    impl<const M: usize> MaskKeyStore for ToyStore<M> {
+        fn generate_mask_key(
+            &mut self,
+            public_key: &mut [u8; ML_KEM_512_PUBLIC_KEY_BYTES],
+        ) -> Result<()> {
+            let secret = hash(&[
+                b"toy-secret",
+                &[self.seed],
+                &self.generation().to_le_bytes(),
+            ]);
+            *public_key = public_of(&secret);
+            self.secret = Some(secret);
+            Ok(())
+        }
+
+        fn encapsulate_to(
+            &mut self,
+            peer: u16,
+            peer_public_key: &[u8; ML_KEM_512_PUBLIC_KEY_BYTES],
+            ciphertext: &mut [u8; ML_KEM_512_CIPHERTEXT_BYTES],
+        ) -> Result<()> {
+            self.counter += 1;
+            let random = hash(&[b"toy-random", &[self.seed, self.counter]]);
+            // The ciphertext carries the randomness under a pad only the key
+            // holder can rebuild; the shared secret binds both.
+            let mut pad = [0u8; 32];
+            xof_keyed(peer_public_key, &[b"toy-pad"], &mut pad);
+            ciphertext.fill(0x5c);
+            for (out, (r, p)) in ciphertext.iter_mut().zip(random.iter().zip(&pad)) {
+                *out = r ^ p;
+            }
+            self.pending[usize::from(peer) - 1] = Some(hash(&[b"toy-shared", &random]));
+            Ok(())
+        }
+
+        fn decapsulate_from(
+            &mut self,
+            peer: u16,
+            ciphertext: &[u8; ML_KEM_512_CIPHERTEXT_BYTES],
+        ) -> Result<()> {
+            let secret = self.secret.ok_or(Error::InvalidState)?;
+            let mut pad = [0u8; 32];
+            xof_keyed(&public_of(&secret), &[b"toy-pad"], &mut pad);
+            let mut random = [0u8; 32];
+            for (out, (c, p)) in random.iter_mut().zip(ciphertext.iter().zip(&pad)) {
+                *out = c ^ p;
+            }
+            self.pending[usize::from(peer) - 1] = Some(hash(&[b"toy-shared", &random]));
+            Ok(())
+        }
+
+        fn stage_root(
+            &mut self,
+            peer: u16,
+            transcript: &Digest,
+            low: u16,
+            high: u16,
+        ) -> Result<()> {
+            if self.fail_stage_for == Some(peer) {
+                return Err(Error::InvalidState);
+            }
+            let shared = self.pending[usize::from(peer) - 1]
+                .take()
+                .ok_or(Error::InvalidState)?;
+            self.staged
+                .stage(peer, &derive_pairwise_root(&shared, transcript, low, high))
+        }
+
+        fn derive_staged(&mut self, peer: u16, parts: &[&[u8]], output: &mut [u8]) -> Result<()> {
+            if core::mem::take(&mut self.fail_derive_once) {
+                return Err(Error::InvalidState);
+            }
+            self.staged.derive(peer, parts, output)
+        }
+
+        fn commit_roots(&mut self) -> Result<()> {
+            self.staged.commit(&mut self.table)
+        }
+
+        fn discard_staged_roots(&mut self) -> Result<()> {
+            self.staged.discard();
+            Ok(())
+        }
+
+        fn erase_mask_key(&mut self) -> Result<()> {
+            if self.erase_works {
+                self.secret = None;
+                self.pending = [None; M];
+            }
+            Ok(())
+        }
+
+        fn mask_key_erased(&self) -> Result<bool> {
+            Ok(self.secret.is_none())
+        }
+    }
+
+    /// Directory in which every member's verifying key is one byte, its
+    /// identifier, and signatures are keyed hashes under that byte.
+    pub struct ToyDirectory {
+        pub members: u64,
+        pub keys: [[u8; 1]; MAX_MEMBERS],
+    }
+
+    impl ToyDirectory {
+        pub fn new(count: u16) -> Self {
+            Self {
+                members: (1u64 << count) - 1,
+                keys: core::array::from_fn(|index| [index as u8 + 1]),
+            }
+        }
+    }
+
+    impl PeerDirectory for ToyDirectory {
+        fn members(&self) -> u64 {
+            self.members
+        }
+        fn verifying_key(&self, node: u16) -> Result<&[u8]> {
+            if contains(self.members, node) {
+                Ok(&self.keys[usize::from(node) - 1])
+            } else {
+                Err(Error::Roster)
+            }
+        }
+        fn certificate_digest(&self, node: u16) -> Result<Digest> {
+            Ok(hash(&[b"toy-certificate", &node.to_le_bytes()]))
+        }
+    }
+
+    /// Signature service of one sensor in the toy scheme. The second field
+    /// injects a fault: the signing call with that countdown at zero fails.
+    pub struct ToySigner(pub u8, pub Option<u8>);
+
+    fn toy_signature(key: u8, message: &[&[u8]]) -> Digest {
+        let mut hasher = AsconHash256::new();
+        hasher.update(b"toy-signature");
+        hasher.update([key]);
+        for part in message {
+            hasher.update(part);
+        }
+        hasher.finalize().into()
+    }
+
+    impl JoinSignatures for ToySigner {
+        fn verify(&mut self, key: &[u8], message: &[&[u8]], signature: &[u8]) -> Result<()> {
+            if key.len() == 1 && signature == toy_signature(key[0], message) {
+                Ok(())
+            } else {
+                Err(Error::Authentication)
+            }
+        }
+
+        fn sign(&mut self, message: &[&[u8]], output: &mut [u8]) -> Result<usize> {
+            if let Some(left) = self.1 {
+                if left == 0 {
+                    self.1 = None;
+                    return Err(Error::InvalidState);
+                }
+                self.1 = Some(left - 1);
+            }
+            output
+                .get_mut(..32)
+                .ok_or(Error::Capacity)?
+                .copy_from_slice(&toy_signature(self.0, message));
+            Ok(32)
+        }
+    }
+}
+
+#[cfg(test)]
+// The tests index parallel arrays of sensors, stores and buffers.
+#[allow(clippy::needless_range_loop)]
+mod tests {
+    use super::test_support::*;
+    use super::*;
+
+    const N: usize = 4;
+    const ADVERT: usize = ADVERT_FIXED_BYTES + 32;
+    /// The buffer is sized for a real ML-DSA-44 signature; the toy
+    /// signature is shorter, and the returned length says so.
+    const BUNDLE: usize = mask_key_bundle_len(3);
+
+    struct Net {
+        directory: ToyDirectory,
+        stores: [ToyStore<8>; N],
+        signers: [ToySigner; N],
+        sensors: [SensorMaskKeys<8>; N],
+        adverts: [[u8; ADVERT]; N],
+        bundles: [[u8; BUNDLE]; N],
+        bundle_lens: [usize; N],
+    }
+
+    fn begin(generation: u32) -> Net {
+        let directory = ToyDirectory::new(N as u16);
+        let mut stores: [ToyStore<8>; N] =
+            core::array::from_fn(|i| ToyStore::new(1, generation, i as u16 + 1));
+        let mut signers: [ToySigner; N] = core::array::from_fn(|i| ToySigner(i as u8 + 1, None));
+        let mut adverts = [[0u8; ADVERT]; N];
+        let sensors = core::array::from_fn(|i| {
+            let mut out = [0u8; MASK_KEY_ADVERT_BYTES];
+            let (sensor, len) =
+                SensorMaskKeys::begin(&directory, &mut stores[i], &mut signers[i], &mut out)
+                    .unwrap();
+            assert_eq!(len, ADVERT);
+            adverts[i].copy_from_slice(&out[..len]);
+            sensor
+        });
+        Net {
+            directory,
+            stores,
+            signers,
+            sensors,
+            adverts,
+            bundles: [[0; BUNDLE]; N],
+            bundle_lens: [0; N],
+        }
+    }
+
+    /// Delivers every advertisement to every sensor, highest sender first.
+    fn advertise(net: &mut Net) {
+        for i in 0..N {
+            let mut outcome = AdvertOutcome::Pending;
+            for j in (0..N).rev() {
+                let accepted = net.sensors[i]
+                    .accept_advert(
+                        &net.adverts[j],
+                        &net.directory,
+                        &mut net.stores[i],
+                        &mut net.signers[i],
+                        &mut net.bundles[i],
+                    )
+                    .unwrap();
+                // The relay reflects the sensor's own advertisement too.
+                assert_eq!(accepted == AdvertOutcome::Own, i == j);
+                if i != j {
+                    outcome = accepted;
+                }
+            }
+            let AdvertOutcome::Complete { bundle_len } = outcome else {
+                panic!("sensor {} did not complete", i + 1);
+            };
+            let recipients = N - 1 - i;
+            assert_eq!(net.sensors[i].bundle_recipients(), recipients);
+            assert_eq!(
+                bundle_len,
+                if recipients == 0 {
+                    0
+                } else {
+                    BUNDLE_HEADER_BYTES + recipients * BUNDLE_ENTRY_BYTES + 2 + 32
+                }
+            );
+            net.bundle_lens[i] = bundle_len;
+        }
+    }
+
+    /// The delivery a relay cuts out of `sender`'s bundle for `recipient`.
+    fn delivery(net: &Net, sender: usize, recipient: usize) -> ([u8; 1024], usize) {
+        let bundle = &net.bundles[sender][..net.bundle_lens[sender]];
+        let count = usize::from(bundle[7]);
+        let mut out = [0u8; 1024];
+        out[..2].copy_from_slice(&bundle[..2]);
+        out[2..4].copy_from_slice(&(recipient as u16 + 1).to_le_bytes());
+        out[4..9].copy_from_slice(&bundle[2..7]);
+        let mut at = DELIVERY_FIXED_BYTES;
+        for rank in 0..count {
+            let entry =
+                &bundle[BUNDLE_HEADER_BYTES + rank * BUNDLE_ENTRY_BYTES..][..BUNDLE_ENTRY_BYTES];
+            if u16_at(entry, 0) == recipient as u16 + 1 {
+                out[9..9 + ML_KEM_512_CIPHERTEXT_BYTES].copy_from_slice(&entry[2..]);
+            }
+            out[at..at + 2].copy_from_slice(&entry[..2]);
+            out[at + 2..at + DIGEST_ENTRY_BYTES]
+                .copy_from_slice(&hash(&[CIPHERTEXT_LABEL, &entry[2..]]));
+            at += DIGEST_ENTRY_BYTES;
+        }
+        out[DELIVERY_FIXED_BYTES - 1] = count as u8;
+        let signature = &bundle[BUNDLE_HEADER_BYTES + count * BUNDLE_ENTRY_BYTES..];
+        out[at..at + signature.len()].copy_from_slice(signature);
+        (out, at + signature.len())
+    }
+
+    fn establish(net: &mut Net) {
+        advertise(net);
+        for sender in 0..N {
+            for recipient in sender + 1..N {
+                let (bytes, len) = delivery(net, sender, recipient);
+                let mut confirm = [0u8; MASK_KEY_CONFIRM_BYTES];
+                net.sensors[recipient]
+                    .accept_delivery(
+                        &bytes[..len],
+                        &net.directory,
+                        &mut net.stores[recipient],
+                        &mut net.signers[recipient],
+                        &mut confirm,
+                    )
+                    .unwrap();
+                net.sensors[sender]
+                    .accept_confirm(&confirm, &mut net.stores[sender])
+                    .unwrap();
+            }
+        }
+        for i in 0..N {
+            assert!(net.sensors[i].is_complete());
+            net.sensors[i].finish(&mut net.stores[i]).unwrap();
+            assert_eq!(net.stores[i].mask_key_erased(), Ok(true));
+        }
+    }
+
+    fn root_fingerprint(net: &mut Net, owner: usize, peer: usize) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        net.stores[owner]
+            .derive(peer as u16 + 1, &[b"fingerprint"], &mut out)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn object_sizes_match_the_host_size_model() {
+        assert_eq!(MASK_KEY_ADVERT_BYTES, 3_229);
+        assert_eq!(MASK_KEY_CONFIRM_BYTES, 41);
+        // Host model: bundle 2430 + 770 k, delivery 3200 + 34 k.
+        assert_eq!(mask_key_bundle_len(31), 2_430 + 770 * 31);
+        assert_eq!(mask_key_delivery_len(31), 3_200 + 34 * 31);
+        assert_eq!(MAX_MASK_KEY_DELIVERY_BYTES, 5_342);
+        const {
+            assert!(core::mem::size_of::<SensorMaskKeys<32>>() < 3_300);
+            assert!(core::mem::size_of::<SensorMaskKeys<64>>() < 6_500);
+        }
+    }
+
+    #[test]
+    fn every_pair_establishes_one_shared_root_and_the_key_is_erased() {
+        let mut net = begin(1);
+        establish(&mut net);
+        let mut seen = [[0u8; 16]; N * N];
+        for a in 0..N {
+            for b in a + 1..N {
+                let left = root_fingerprint(&mut net, a, b);
+                assert_eq!(left, root_fingerprint(&mut net, b, a));
+                assert!(!seen.contains(&left), "roots of different pairs collide");
+                seen[a * N + b] = left;
+            }
+        }
+        // A second generation yields unrelated roots.
+        let mut next = begin(2);
+        establish(&mut next);
+        assert_ne!(
+            root_fingerprint(&mut net, 0, 1),
+            root_fingerprint(&mut next, 0, 1)
+        );
+        // Nothing more is accepted once establishment is finished.
+        let advert = net.adverts[1];
+        assert_eq!(
+            net.sensors[0].accept_advert(
+                &advert,
+                &net.directory,
+                &mut net.stores[0],
+                &mut net.signers[0],
+                &mut net.bundles[0]
+            ),
+            Err(Error::InvalidState)
+        );
+    }
+
+    #[test]
+    fn adverts_are_checked_one_by_one_and_the_set_must_be_complete() {
+        let mut net = begin(1);
+        let (sensor, store, signer) =
+            (&mut net.sensors[0], &mut net.stores[0], &mut net.signers[0]);
+        let bundle = &mut net.bundles[0];
+        let mut accept = |sensor: &mut SensorMaskKeys<8>, advert: &[u8]| {
+            sensor.accept_advert(advert, &net.directory, store, signer, bundle)
+        };
+        // A substituted key, a key signed by another sensor, another
+        // generation, a sensor outside the roster, a truncated object.
+        let mut substituted = net.adverts[1];
+        substituted[20] ^= 1;
+        assert_eq!(accept(sensor, &substituted), Err(Error::Authentication));
+        let mut relabelled = net.adverts[2];
+        relabelled[0] = 2;
+        assert_eq!(accept(sensor, &relabelled), Err(Error::Authentication));
+        let mut other_generation = net.adverts[1];
+        other_generation[3] ^= 1;
+        assert_eq!(accept(sensor, &other_generation), Err(Error::Roster));
+        let mut outsider = net.adverts[1];
+        outsider[0] = 9;
+        assert_eq!(accept(sensor, &outsider), Err(Error::Roster));
+        assert_eq!(
+            accept(sensor, &net.adverts[1][..ADVERT - 1]),
+            Err(Error::Malformed)
+        );
+        // A reflected copy of the sensor's own advertisement is harmless
+        // unless it was altered.
+        assert_eq!(accept(sensor, &net.adverts[0]), Ok(AdvertOutcome::Own));
+        let mut altered = net.adverts[0];
+        altered[100] ^= 1;
+        assert_eq!(accept(sensor, &altered), Err(Error::Authentication));
+
+        assert_eq!(accept(sensor, &net.adverts[1]), Ok(AdvertOutcome::Pending));
+        assert_eq!(accept(sensor, &net.adverts[1]), Err(Error::Duplicate));
+        assert_eq!(accept(sensor, &net.adverts[3]), Ok(AdvertOutcome::Pending));
+        // With one advertisement withheld nothing is derived or signed.
+        assert!(!sensor.is_complete());
+        let mut confirm = [0u8; MASK_KEY_CONFIRM_BYTES];
+        assert_eq!(
+            sensor.accept_delivery(&[0; 3300], &net.directory, store, signer, &mut confirm),
+            Err(Error::InvalidState)
+        );
+        assert_eq!(sensor.finish(store), Err(Error::InvalidState));
+        assert_eq!((store.peers(), store.staged.peers()), (0, 0));
+        assert!(matches!(
+            sensor.accept_advert(&net.adverts[2], &net.directory, store, signer, bundle),
+            Ok(AdvertOutcome::Complete { .. })
+        ));
+        // The roots exist, staged: aggregation cannot see them yet.
+        assert_eq!((store.peers(), store.staged.peers()), (0, 0b1110));
+    }
+
+    #[test]
+    fn a_relay_cannot_substitute_redirect_or_replay_a_ciphertext() {
+        let mut net = begin(1);
+        advertise(&mut net);
+        let (good, len) = delivery(&net, 0, 2);
+        let mut confirm = [0u8; MASK_KEY_CONFIRM_BYTES];
+        let mut accept = |net: &mut Net, recipient: usize, bytes: &[u8]| {
+            net.sensors[recipient].accept_delivery(
+                bytes,
+                &net.directory,
+                &mut net.stores[recipient],
+                &mut net.signers[recipient],
+                &mut confirm,
+            )
+        };
+        // A swapped ciphertext; the same with the digest list repaired; a
+        // delivery redirected to another sensor; one from a higher sender;
+        // one for another generation; a truncated one.
+        let mut swapped = good;
+        swapped[40] ^= 1;
+        assert_eq!(
+            accept(&mut net, 2, &swapped[..len]),
+            Err(Error::Authentication)
+        );
+        let repaired_digest = hash(&[CIPHERTEXT_LABEL, &swapped[9..9 + 768]]);
+        let slot = DELIVERY_FIXED_BYTES + DIGEST_ENTRY_BYTES + 2;
+        swapped[slot..slot + 32].copy_from_slice(&repaired_digest);
+        assert_eq!(
+            accept(&mut net, 2, &swapped[..len]),
+            Err(Error::Authentication)
+        );
+        assert_eq!(accept(&mut net, 3, &good[..len]), Err(Error::Roster));
+        let mut redirected = good;
+        redirected[2] = 4;
+        assert_eq!(
+            accept(&mut net, 3, &redirected[..len]),
+            Err(Error::Authentication)
+        );
+        let (from_higher, higher_len) = delivery(&net, 2, 3);
+        let mut reversed = from_higher;
+        reversed[2] = 2;
+        assert_eq!(
+            accept(&mut net, 1, &reversed[..higher_len]),
+            Err(Error::Roster)
+        );
+        let mut other_generation = good;
+        other_generation[5] ^= 1;
+        assert_eq!(
+            accept(&mut net, 2, &other_generation[..len]),
+            Err(Error::Roster)
+        );
+        assert_eq!(accept(&mut net, 2, &good[..len - 1]), Err(Error::Malformed));
+        assert_eq!(
+            (net.stores[2].peers(), net.stores[2].staged.peers()),
+            (0, 0b1000),
+            "only the root it encapsulated for, and that one staged"
+        );
+
+        assert_eq!(accept(&mut net, 2, &good[..len]), Ok(()));
+        assert_eq!(accept(&mut net, 2, &good[..len]), Err(Error::Duplicate));
+    }
+
+    #[test]
+    fn confirmation_is_required_bound_to_the_pair_and_cannot_be_forged() {
+        let mut net = begin(1);
+        advertise(&mut net);
+        let (bytes, len) = delivery(&net, 0, 1);
+        let mut confirm = [0u8; MASK_KEY_CONFIRM_BYTES];
+        net.sensors[1]
+            .accept_delivery(
+                &bytes[..len],
+                &net.directory,
+                &mut net.stores[1],
+                &mut net.signers[1],
+                &mut confirm,
+            )
+            .unwrap();
+        // Sensor 1 has roots with all three peers but no confirmation yet.
+        assert!(!net.sensors[0].is_complete());
+        assert_eq!(
+            net.sensors[0].finish(&mut net.stores[0]),
+            Err(Error::InvalidState)
+        );
+
+        let mut forged = confirm;
+        forged[20] ^= 1;
+        assert_eq!(
+            net.sensors[0].accept_confirm(&forged, &mut net.stores[0]),
+            Err(Error::Authentication)
+        );
+        let mut misaddressed = confirm;
+        misaddressed[2] = 3;
+        assert_eq!(
+            net.sensors[0].accept_confirm(&misaddressed, &mut net.stores[0]),
+            Err(Error::Roster)
+        );
+        // The tag of the pair (1, 2) does not confirm the pair (1, 3).
+        let mut relabelled = confirm;
+        relabelled[0] = 3;
+        assert_eq!(
+            net.sensors[0].accept_confirm(&relabelled, &mut net.stores[0]),
+            Err(Error::Authentication)
+        );
+        assert_eq!(
+            net.sensors[0].accept_confirm(&confirm[..40], &mut net.stores[0]),
+            Err(Error::Malformed)
+        );
+        assert_eq!(
+            net.sensors[0].accept_confirm(&confirm, &mut net.stores[0]),
+            Ok(())
+        );
+        assert_eq!(
+            net.sensors[0].accept_confirm(&confirm, &mut net.stores[0]),
+            Err(Error::InvalidState)
+        );
+        // A confirmation addressed to another sensor is refused as such,
+        // and a sensor that encapsulated nothing awaits none.
+        assert_eq!(
+            net.sensors[3].accept_confirm(&confirm, &mut net.stores[3]),
+            Err(Error::Roster)
+        );
+        let mut unexpected = confirm;
+        unexpected[2] = 4;
+        assert_eq!(
+            net.sensors[3].accept_confirm(&unexpected, &mut net.stores[3]),
+            Err(Error::InvalidState)
+        );
+    }
+
+    #[test]
+    fn roots_are_invisible_to_aggregation_until_every_pair_is_confirmed() {
+        // The relay delivers sensor 1's ciphertext to sensor 3 and withholds
+        // sensor 2's. Sensor 3 holds staged roots with 1 and 4 and nothing
+        // an aggregation round could be started on.
+        let mut net = begin(1);
+        advertise(&mut net);
+        let (bytes, len) = delivery(&net, 0, 2);
+        let mut confirm = [0u8; MASK_KEY_CONFIRM_BYTES];
+        net.sensors[2]
+            .accept_delivery(
+                &bytes[..len],
+                &net.directory,
+                &mut net.stores[2],
+                &mut net.signers[2],
+                &mut confirm,
+            )
+            .unwrap();
+        assert_eq!(
+            net.sensors[2].finish(&mut net.stores[2]),
+            Err(Error::InvalidState)
+        );
+        assert_eq!(net.stores[2].staged.peers(), 0b1001);
+        assert_eq!(net.stores[2].peers(), 0);
+        assert!(crate::SensorSecAgg::<8>::new(&net.stores[2], 3).is_err());
+        let mut out = [0u8; 16];
+        assert_eq!(
+            net.stores[2].derive(1, &[b"mask"], &mut out),
+            Err(Error::Roster)
+        );
+        // Unconfirmed roots on the encapsulating side are staged as well.
+        assert_eq!(
+            (net.stores[0].peers(), net.stores[0].staged.peers()),
+            (0, 0b1110)
+        );
+        // Abort destroys what was staged, and the store can begin again.
+        net.sensors[2].abort(&mut net.stores[2]).unwrap();
+        assert_eq!(net.stores[2].staged.peers(), 0);
+        assert_eq!(net.stores[2].mask_key_erased(), Ok(true));
+        let mut advert = [0u8; MASK_KEY_ADVERT_BYTES];
+        assert!(
+            SensorMaskKeys::<8>::begin(
+                &net.directory,
+                &mut net.stores[2],
+                &mut net.signers[2],
+                &mut advert
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_reset_mid_establishment_leaves_no_usable_root() {
+        // The state machine is lost with staged roots behind the store. The
+        // next attempt starts from nothing.
+        let mut net = begin(1);
+        advertise(&mut net);
+        assert_eq!(net.stores[0].staged.peers(), 0b1110);
+        let mut advert = [0u8; MASK_KEY_ADVERT_BYTES];
+        let (fresh, _) = SensorMaskKeys::<8>::begin(
+            &net.directory,
+            &mut net.stores[0],
+            &mut net.signers[0],
+            &mut advert,
+        )
+        .unwrap();
+        assert_eq!(
+            (net.stores[0].peers(), net.stores[0].staged.peers()),
+            (0, 0)
+        );
+        assert!(!fresh.is_complete());
+    }
+
+    #[test]
+    fn a_fault_while_completing_the_bundle_is_fatal_and_abort_recovers() {
+        // The signature service fails on the bundle (its first signature
+        // was the advertisement).
+        let mut net = begin(1);
+        net.signers[0].1 = Some(0);
+        let mut last = Ok(AdvertOutcome::Pending);
+        for j in 1..N {
+            last = net.sensors[0].accept_advert(
+                &net.adverts[j],
+                &net.directory,
+                &mut net.stores[0],
+                &mut net.signers[0],
+                &mut net.bundles[0],
+            );
+        }
+        assert_eq!(last, Err(Error::InvalidState));
+        fatal_then_recoverable(&mut net, 0);
+
+        // The store fails while staging the second of three roots.
+        let mut net = begin(1);
+        net.stores[0].fail_stage_for = Some(3);
+        let mut last = Ok(AdvertOutcome::Pending);
+        for j in 1..N {
+            last = net.sensors[0].accept_advert(
+                &net.adverts[j],
+                &net.directory,
+                &mut net.stores[0],
+                &mut net.signers[0],
+                &mut net.bundles[0],
+            );
+        }
+        assert_eq!(last, Err(Error::InvalidState));
+        assert_eq!(net.stores[0].staged.peers(), 0b0010, "a prefix was staged");
+        net.stores[0].fail_stage_for = None;
+        fatal_then_recoverable(&mut net, 0);
+    }
+
+    /// After a fatal completion: nothing is accepted, nothing is confirmed
+    /// to a lower peer, nothing is visible, and abort clears the store.
+    fn fatal_then_recoverable(net: &mut Net, i: usize) {
+        let advert = net.adverts[1];
+        assert_eq!(
+            net.sensors[i].accept_advert(
+                &advert,
+                &net.directory,
+                &mut net.stores[i],
+                &mut net.signers[i],
+                &mut net.bundles[i],
+            ),
+            Err(Error::InvalidState)
+        );
+        let mut confirm = [0u8; MASK_KEY_CONFIRM_BYTES];
+        assert_eq!(
+            net.sensors[i].accept_delivery(
+                &[0; 3300],
+                &net.directory,
+                &mut net.stores[i],
+                &mut net.signers[i],
+                &mut confirm,
+            ),
+            Err(Error::InvalidState)
+        );
+        assert_eq!(
+            net.sensors[i].accept_confirm(&confirm, &mut net.stores[i]),
+            Err(Error::InvalidState)
+        );
+        assert_eq!(
+            net.sensors[i].finish(&mut net.stores[i]),
+            Err(Error::InvalidState)
+        );
+        assert_eq!(net.stores[i].peers(), 0);
+        net.sensors[i].abort(&mut net.stores[i]).unwrap();
+        assert_eq!(net.stores[i].staged.peers(), 0);
+        assert_eq!(net.stores[i].mask_key_erased(), Ok(true));
+        let mut advert = [0u8; MASK_KEY_ADVERT_BYTES];
+        assert!(
+            SensorMaskKeys::<8>::begin(
+                &net.directory,
+                &mut net.stores[i],
+                &mut net.signers[i],
+                &mut advert
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_transient_store_fault_on_a_delivery_can_be_retried() {
+        let mut net = begin(1);
+        advertise(&mut net);
+        let (bytes, len) = delivery(&net, 0, 1);
+        let mut confirm = [0u8; MASK_KEY_CONFIRM_BYTES];
+        net.stores[1].fail_derive_once = true;
+        let accept = |net: &mut Net, confirm: &mut [u8; MASK_KEY_CONFIRM_BYTES]| {
+            net.sensors[1].accept_delivery(
+                &bytes[..len],
+                &net.directory,
+                &mut net.stores[1],
+                &mut net.signers[1],
+                confirm,
+            )
+        };
+        assert_eq!(accept(&mut net, &mut confirm), Err(Error::InvalidState));
+        assert_eq!(accept(&mut net, &mut confirm), Ok(()));
+        assert_eq!(accept(&mut net, &mut confirm), Err(Error::Duplicate));
+        assert_eq!(
+            net.sensors[0].accept_confirm(&confirm, &mut net.stores[0]),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn establishment_covers_identifiers_up_to_sixty_four() {
+        // Roster {1, 63, 64} on the largest state machine.
+        let mut directory = ToyDirectory::new(1);
+        directory.members = 1 | 1 << 62 | 1 << 63;
+        let nodes = [1u16, 63, 64];
+        let mut stores: [ToyStore<64>; 3] = core::array::from_fn(|i| ToyStore::new(1, 1, nodes[i]));
+        let mut signers: [ToySigner; 3] = core::array::from_fn(|i| ToySigner(nodes[i] as u8, None));
+        let mut adverts = [[0u8; ADVERT]; 3];
+        let mut sensors: [SensorMaskKeys<64>; 3] = core::array::from_fn(|i| {
+            let mut out = [0u8; MASK_KEY_ADVERT_BYTES];
+            let (sensor, len) =
+                SensorMaskKeys::begin(&directory, &mut stores[i], &mut signers[i], &mut out)
+                    .unwrap();
+            adverts[i].copy_from_slice(&out[..len]);
+            sensor
+        });
+        let mut bundles = [[0u8; mask_key_bundle_len(2)]; 3];
+        let mut lens = [0usize; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                if let AdvertOutcome::Complete { bundle_len } = sensors[i]
+                    .accept_advert(
+                        &adverts[j],
+                        &directory,
+                        &mut stores[i],
+                        &mut signers[i],
+                        &mut bundles[i],
+                    )
+                    .unwrap()
+                {
+                    lens[i] = bundle_len;
+                }
+            }
+        }
+        assert_eq!(
+            [
+                sensors[0].bundle_recipients(),
+                sensors[1].bundle_recipients(),
+                sensors[2].bundle_recipients()
+            ],
+            [2, 1, 0]
+        );
+        assert_eq!(lens[2], 0);
+        assert!(lens[0] > lens[1] && lens[1] > 0);
+        assert_eq!(stores[0].staged.peers(), 1 << 62 | 1 << 63);
+    }
+
+    #[test]
+    fn sensors_with_different_views_of_the_adverts_do_not_agree_on_a_root() {
+        // Sensor 3 advertises one key to sensor 1 and another to sensor 2;
+        // the toy signer lets the test play a compromised sensor 3.
+        let mut net = begin(1);
+        let mut other = begin(1);
+        let mut second_key = [0u8; ML_KEM_512_PUBLIC_KEY_BYTES];
+        ToyStore::<8>::new(1, 7, 3)
+            .generate_mask_key(&mut second_key)
+            .unwrap();
+        let mut forged = net.adverts[2];
+        forged[7..7 + ML_KEM_512_PUBLIC_KEY_BYTES].copy_from_slice(&second_key);
+        let scope = scope(1, 1);
+        ToySigner(3, None)
+            .sign(
+                &[
+                    ADVERT_LABEL,
+                    &scope,
+                    &3u16.to_le_bytes(),
+                    &800u32.to_le_bytes(),
+                    &second_key,
+                ],
+                &mut forged[ADVERT_FIXED_BYTES..],
+            )
+            .unwrap();
+        other.adverts[2] = forged;
+        advertise(&mut net);
+        // In the other view only sensor 2 matters; it accepts the second key
+        // because sensor 3 really signed it.
+        for j in [0usize, 2, 3] {
+            other.sensors[1]
+                .accept_advert(
+                    &other.adverts[j],
+                    &other.directory,
+                    &mut other.stores[1],
+                    &mut other.signers[1],
+                    &mut other.bundles[1],
+                )
+                .unwrap();
+        }
+        // Sensor 1 saw the first key set, sensor 2 the second. Sensor 2
+        // refuses sensor 1's ciphertext: the signed digest list covers a
+        // different advertisement set.
+        let (bytes, len) = delivery(&net, 0, 1);
+        let mut confirm = [0u8; MASK_KEY_CONFIRM_BYTES];
+        assert_eq!(
+            other.sensors[1].accept_delivery(
+                &bytes[..len],
+                &other.directory,
+                &mut other.stores[1],
+                &mut other.signers[1],
+                &mut confirm,
+            ),
+            Err(Error::Authentication)
+        );
+    }
+
+    #[test]
+    fn the_generation_key_must_be_attested_erased() {
+        let mut net = begin(1);
+        net.stores[3].erase_works = false;
+        establish_all_but_finish(&mut net);
+        assert_eq!(
+            net.sensors[3].finish(&mut net.stores[3]),
+            Err(Error::KeyErasure)
+        );
+        net.stores[2].erase_works = false;
+        assert_eq!(
+            net.sensors[2].abort(&mut net.stores[2]),
+            Err(Error::KeyErasure)
+        );
+        assert_eq!(net.sensors[1].abort(&mut net.stores[1]), Ok(()));
+        assert_eq!(
+            net.sensors[1].finish(&mut net.stores[1]),
+            Err(Error::InvalidState)
+        );
+        // Nothing was committed while the key was alive, and once the store
+        // erases, the same calls succeed.
+        assert_eq!(net.stores[3].peers(), 0);
+        net.stores[3].erase_works = true;
+        assert_eq!(net.sensors[3].finish(&mut net.stores[3]), Ok(()));
+        assert_eq!(net.stores[3].peers(), 0b0111);
+        net.stores[2].erase_works = true;
+        assert_eq!(net.sensors[2].abort(&mut net.stores[2]), Ok(()));
+        assert_eq!(
+            (net.stores[2].peers(), net.stores[2].staged.peers()),
+            (0, 0)
+        );
+        // Abort acts on the sensor's own store only, and not after finish.
+        assert_eq!(
+            net.sensors[0].abort(&mut net.stores[3]),
+            Err(Error::InvalidState)
+        );
+        assert_eq!(
+            net.sensors[3].abort(&mut net.stores[3]),
+            Err(Error::InvalidState)
+        );
+        assert_eq!(net.stores[3].peers(), 0b0111);
+    }
+
+    #[test]
+    fn a_failed_advertisement_signature_leaves_no_generation_key() {
+        let directory = ToyDirectory::new(4);
+        let mut advert = [0u8; MASK_KEY_ADVERT_BYTES];
+        let mut store = ToyStore::<8>::new(1, 1, 1);
+        let mut signer = ToySigner(1, Some(0));
+        assert_eq!(
+            SensorMaskKeys::<8>::begin(&directory, &mut store, &mut signer, &mut advert).err(),
+            Some(Error::InvalidState)
+        );
+        assert_eq!(store.mask_key_erased(), Ok(true));
+        // A store that does not erase is reported, not passed over.
+        let mut store = ToyStore::<8>::new(1, 1, 1);
+        store.erase_works = false;
+        let mut signer = ToySigner(1, Some(0));
+        assert_eq!(
+            SensorMaskKeys::<8>::begin(&directory, &mut store, &mut signer, &mut advert).err(),
+            Some(Error::KeyErasure)
+        );
+    }
+
+    fn establish_all_but_finish(net: &mut Net) {
+        advertise(net);
+        for sender in 0..N {
+            for recipient in sender + 1..N {
+                let (bytes, len) = delivery(net, sender, recipient);
+                let mut confirm = [0u8; MASK_KEY_CONFIRM_BYTES];
+                net.sensors[recipient]
+                    .accept_delivery(
+                        &bytes[..len],
+                        &net.directory,
+                        &mut net.stores[recipient],
+                        &mut net.signers[recipient],
+                        &mut confirm,
+                    )
+                    .unwrap();
+                net.sensors[sender]
+                    .accept_confirm(&confirm, &mut net.stores[sender])
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn configuration_and_buffers_are_validated() {
+        let directory = ToyDirectory::new(4);
+        let mut signer = ToySigner(1, None);
+        let mut advert = [0u8; MASK_KEY_ADVERT_BYTES];
+        // A sensor outside the roster, a state machine too small for the
+        // roster, a store that already holds roots, a short buffer.
+        let mut outsider = ToyStore::<8>::new(1, 1, 6);
+        assert_eq!(
+            SensorMaskKeys::<8>::begin(&directory, &mut outsider, &mut signer, &mut advert).err(),
+            Some(Error::Roster)
+        );
+        let mut store = ToyStore::<8>::new(1, 1, 1);
+        assert_eq!(
+            SensorMaskKeys::<2>::begin(&directory, &mut store, &mut signer, &mut advert).err(),
+            Some(Error::Capacity)
+        );
+        assert_eq!(
+            SensorMaskKeys::<8>::begin(&directory, &mut store, &mut signer, &mut advert[..100])
+                .err(),
+            Some(Error::Capacity)
+        );
+        assert_eq!(
+            store.mask_key_erased(),
+            Ok(true),
+            "no key before a valid begin"
+        );
+        store.table.install(2, &[7; 32]).unwrap();
+        assert_eq!(
+            SensorMaskKeys::<8>::begin(&directory, &mut store, &mut signer, &mut advert).err(),
+            Some(Error::InvalidState)
+        );
+        // The bundle buffer must hold the whole bundle from the first call.
+        let mut net = begin(1);
+        assert_eq!(
+            net.sensors[0].accept_advert(
+                &net.adverts[1],
+                &net.directory,
+                &mut net.stores[0],
+                &mut net.signers[0],
+                &mut net.bundles[0][..BUNDLE - 1],
+            ),
+            Err(Error::Capacity)
+        );
+        // Another sensor's store is refused.
+        assert_eq!(
+            net.sensors[0].accept_advert(
+                &net.adverts[1],
+                &net.directory,
+                &mut net.stores[1],
+                &mut net.signers[0],
+                &mut net.bundles[0],
+            ),
+            Err(Error::InvalidState)
+        );
+        assert_eq!(
+            derive_pairwise_root(&[1; 32], &[2; 32], 5, 3),
+            derive_pairwise_root(&[1; 32], &[2; 32], 3, 5)
+        );
+    }
+}

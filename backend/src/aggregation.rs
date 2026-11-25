@@ -990,6 +990,22 @@ impl SecAggNode {
         self.last_epoch
     }
 
+    /// Dealers whose share pair this node holds in the round in progress,
+    /// the node itself included. A participant that is missing here either
+    /// sent this node nothing or sent a pair that did not open or did not
+    /// match its commitments.
+    pub fn held_dealers(&self) -> BTreeSet<NodeId> {
+        let mut held: BTreeSet<NodeId> = self
+            .round
+            .as_ref()
+            .map(|round| round.held.keys().copied().collect())
+            .unwrap_or_default();
+        if self.round.is_some() {
+            held.insert(self.id);
+        }
+        held
+    }
+
     /// Epoch of the round in progress, if this node has dealt and has not
     /// aborted since.
     pub fn round_epoch(&self) -> Option<Epoch> {
@@ -1365,6 +1381,7 @@ pub(crate) mod test_support {
     }
 
     /// Test-only read access to one pairwise root.
+    #[cfg(feature = "pqc")]
     pub fn root_of(roots: &PairwiseRoots, peer: NodeId) -> &Seed {
         roots.root(peer).unwrap()
     }

@@ -42,12 +42,19 @@ pqclean_repository = "https://github.com/PQClean/PQClean"
 
 [test_vectors]
 source = "RustCrypto dependency test suites plus GarudaNet randomized wire-level interoperability and negative tests"
-external_acvp_vectors = "not vendored"
-acvp_ml_kem_512_vectors = "PINNED_ACVP_ML_KEM_512"    # NIST ACVP KAT set checksum
-acvp_ml_dsa_44_vectors = "PINNED_ACVP_ML_DSA_44"       # NIST ACVP KAT set checksum
-acvp_ml_dsa_65_vectors = "PINNED_ACVP_ML_DSA_65"       # NIST ACVP KAT set checksum
-acvp_ascon_aead_vectors = "PINNED_ACVP_ASCON_AEAD"     # Ascon ACVP/CAESAR KAT set checksum
-acvp_ascon_hash_vectors = "PINNED_ACVP_ASCON_HASH"     # Ascon ACVP/CAESAR KAT set checksum
+external_acvp_vectors = "vendored under backend/tests/vectors/acvp; see MANIFEST.md there"
+ascon_reference_vectors = "vendored under backend/tests/vectors/ascon-reference; see MANIFEST.md there"
+# Each acvp_* value is "<upstream repository>@<pinned commit> sha256:<set checksum>".
+# The set checksum is the SHA-256 of the concatenated vendored files of that set
+# under backend/tests/vectors/acvp/, in the order MANIFEST.md in that directory
+# lists them. ML-DSA-44 and ML-DSA-65 cases share the same files and therefore
+# one checksum; the Ascon hash entry covers Ascon-Hash256 and Ascon-XOF128.
+# `scripts/fetch-acvp-vectors.sh --check` recomputes and compares all five.
+acvp_ml_kem_512_vectors = "usnistgov/ACVP-Server@975de31eb83d87039ec88934fdc47d8c312b892d sha256:35dec4bf7071934046f9260bb05a9b73b4b815c205aa91a66b2e622bd7184413"    # NIST ACVP KAT set checksum
+acvp_ml_dsa_44_vectors = "usnistgov/ACVP-Server@975de31eb83d87039ec88934fdc47d8c312b892d sha256:d4724b2b59092f3988f10171731c926e9d990d07da1e63ba7064612182e6235a"       # NIST ACVP KAT set checksum
+acvp_ml_dsa_65_vectors = "usnistgov/ACVP-Server@975de31eb83d87039ec88934fdc47d8c312b892d sha256:d4724b2b59092f3988f10171731c926e9d990d07da1e63ba7064612182e6235a"       # NIST ACVP KAT set checksum
+acvp_ascon_aead_vectors = "usnistgov/ACVP-Server@975de31eb83d87039ec88934fdc47d8c312b892d sha256:a84bf352a2449bab49bd96c7357f4eb3c00963c33ce55579fcf475711f2ece1e"     # Ascon ACVP/CAESAR KAT set checksum
+acvp_ascon_hash_vectors = "usnistgov/ACVP-Server@975de31eb83d87039ec88934fdc47d8c312b892d sha256:394f9eb853b16b430854f6de0c5becdbd1ef5c1442b5527c58f0a3129fe18472"     # Ascon ACVP/CAESAR KAT set checksum
 policy = "Before publication or certification, pin each NIST ACVP/KAT corpus version, archive its checksum, and run it against the host implementation and the embedded pqm4/PQClean binding."
 
 [ci]

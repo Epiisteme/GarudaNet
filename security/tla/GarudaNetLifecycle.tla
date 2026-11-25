@@ -89,7 +89,7 @@ VARIABLES
   \* @type: { slots: Str -> { status: Str, epoch: Int, generation: Int,
   \*                           journal: Int, firmware: Int, config: Int },
   \*          activeSlot: Str, journalHead: Int, hwCounter: Int,
-  \*          counterHistory: Set(Int) };
+  \*          counterHistory: Set(Int), bootEpoch: Int, bootFloor: Int };
   persistence,
   \* @type: { phase: Str, stagedFirmware: Int, stagedConfig: Int,
   \*          firmwareFloor: Int, configFloor: Int,
@@ -132,6 +132,8 @@ TypeOK ==
   /\ persistence.journalHead \in 0..MaxJournal
   /\ persistence.hwCounter \in Epochs
   /\ persistence.counterHistory \subseteq Epochs
+  /\ persistence.bootEpoch \in Epochs
+  /\ persistence.bootFloor \in Epochs
   /\ update.phase \in UpdatePhases
   /\ update.stagedFirmware \in Versions
   /\ update.stagedConfig \in Versions
@@ -161,7 +163,8 @@ Init ==
   /\ persistence = [slots |-> [s \in Slots |->
                                   IF s = "A" THEN InitialSlot ELSE EmptySlot],
                      activeSlot |-> "A", journalHead |-> 0,
-                     hwCounter |-> 0, counterHistory |-> {0}]
+                     hwCounter |-> 0, counterHistory |-> {0},
+                     bootEpoch |-> 0, bootFloor |-> 0]
   /\ update = [phase |-> "None", stagedFirmware |-> 0, stagedConfig |-> 0,
                 firmwareFloor |-> 0, configFloor |-> 0,
                 firmwareHistory |-> {0}, configHistory |-> {0},
@@ -471,7 +474,9 @@ ActivateUpdate ==
      /\ persistence' = [persistence EXCEPT
                           !.slots[target].status = "Active",
                           !.activeSlot = target,
-                          !.journalHead = record.journal]
+                          !.journalHead = record.journal,
+                          !.bootEpoch = record.epoch,
+                          !.bootFloor = persistence.hwCounter]
      /\ update' = [update EXCEPT !.phase = "Installed",
                                     !.bootFirmware = record.firmware,
                                     !.bootConfig = record.config,
@@ -504,7 +509,11 @@ Restart ==
                                         \ protocol.erasedGenerations]
      /\ update' = [update EXCEPT !.bootFirmware = active.firmware,
                                     !.bootConfig = active.config]
-     /\ UNCHANGED <<replay, persistence, network>>
+     \* The booted epoch and the counter it was checked against are recorded,
+     \* so that a boot below the counter is observable (NoBootBelowEpochCounter).
+     /\ persistence' = [persistence EXCEPT !.bootEpoch = active.epoch,
+                                             !.bootFloor = persistence.hwCounter]
+     /\ UNCHANGED <<replay, network>>
 
 RestartRekey ==
   LET target == persistence.slots[OtherSlot(persistence.activeSlot)]
@@ -520,7 +529,9 @@ RestartRekey ==
                          ({protocol.activeGeneration} \cup
                           {protocol.pendingGeneration}) \
                          protocol.erasedGenerations]
-     /\ UNCHANGED <<replay, persistence, update, network>>
+     /\ persistence' = [persistence EXCEPT !.bootEpoch = target.epoch,
+                                             !.bootFloor = persistence.hwCounter]
+     /\ UNCHANGED <<replay, update, network>>
 
 JoinActions == BeginJoin \/ CompleteJoin \/ (\E n \in Nodes : AdmitNode(n))
 RosterActions == \E n \in Nodes : RevokeNode(n)
@@ -628,6 +639,11 @@ AuthorizedCompleteUpdateOnly ==
 
 DisruptionSafeUpdate == update.oldImageBootable \/ update.phase = "Installed"
 
+\* A node never boots a state whose epoch is below the hardware counter it
+\* was checked against. Without the two recorded fields a rollback at boot
+\* changes no variable that any other invariant reads.
+NoBootBelowEpochCounter == persistence.bootEpoch >= persistence.bootFloor
+
 Safety ==
   /\ TypeOK
   /\ NoReplayAcceptance
@@ -645,6 +661,7 @@ Safety ==
   /\ ReplayWindowConsistent
   /\ AuthorizedCompleteUpdateOnly
   /\ DisruptionSafeUpdate
+  /\ NoBootBelowEpochCounter
 
 NodeSymmetry == Permutations(Nodes)
 

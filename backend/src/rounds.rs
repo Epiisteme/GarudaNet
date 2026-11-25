@@ -140,6 +140,32 @@ pub fn decode_share_deliveries(input: &[u8]) -> Result<(BTreeSet<NodeId>, Vec<Sh
     Ok((participants, deliveries))
 }
 
+/// Splits a masked-input object into the masked input and the dealers the
+/// sender complains about. The complaint bitmap is the last eight bytes and
+/// is present only when it is not empty.
+pub fn split_masked_input(object: &[u8]) -> Result<(&[u8], BTreeSet<NodeId>)> {
+    let dimensions = usize::from(*object.first().ok_or(Error::InvalidFrame)?);
+    let input_len = Submission::encoded_len(dimensions);
+    match object.len().checked_sub(input_len) {
+        Some(0) => Ok((object, BTreeSet::new())),
+        Some(8) => {
+            let (input, bitmap) = object.split_at(input_len);
+            let bitmap = u64::from_le_bytes(bitmap.try_into().map_err(|_| Error::InvalidFrame)?);
+            if bitmap == 0 {
+                // An empty complaint must be omitted: one encoding per meaning.
+                return Err(Error::InvalidFrame);
+            }
+            Ok((
+                input,
+                (1..=64u16)
+                    .filter(|node| bitmap & (1u64 << (node - 1)) != 0)
+                    .collect(),
+            ))
+        }
+        _ => Err(Error::InvalidFrame),
+    }
+}
+
 pub fn encode_echoes(echoes: &[RosterEcho]) -> Vec<u8> {
     echoes.iter().flat_map(RosterEcho::encode).collect()
 }
@@ -299,8 +325,15 @@ impl GatewayRounds {
                 self.aggregator.accept_deal(deal)?;
             }
             ObjectKind::MaskedInput => {
-                self.aggregator
-                    .submit(Submission::decode(sensor, &object)?)?;
+                let (input, complaints) = split_masked_input(&object)?;
+                let submission = Submission::decode(sensor, input)?;
+                if complaints.is_empty() {
+                    self.aggregator.submit(submission)?;
+                } else {
+                    // The input and its complaint stand or fall together.
+                    self.aggregator
+                        .submit_with_complaints(submission, &complaints)?;
+                }
             }
             ObjectKind::RosterEchoes => {
                 self.aggregator
@@ -484,7 +517,17 @@ impl SensorRounds {
                     }
                 }
                 let submission = self.node.mask(&participants, reading)?;
-                Ok(Some((ObjectKind::MaskedInput, submission.encode()?)))
+                // Participants whose share pair this sensor does not hold
+                // are reported with the masked input.
+                let complaints: BTreeSet<NodeId> = participants
+                    .difference(&self.node.held_dealers())
+                    .copied()
+                    .collect();
+                let mut object = submission.encode()?;
+                if !complaints.is_empty() {
+                    object.extend_from_slice(&member_bitmap(&complaints)?.to_le_bytes());
+                }
+                Ok(Some((ObjectKind::MaskedInput, object)))
             }
             ObjectKind::SurvivorRoster => {
                 let signed = SignedSurvivorRoster::decode(&object)?;
@@ -1051,6 +1094,279 @@ mod tests {
             Err(Error::Authentication)
         );
         assert!(net.gateway.set_link_keys(9, keys(9)).is_err());
+    }
+
+    /// Corrupts every sealed share pair in an encoded deal of `members`
+    /// members, leaving its structure and commitments intact.
+    fn corrupt_sealed_shares(deal: &mut [u8], members: usize) {
+        for holder in 0..members - 1 {
+            deal[77 + 66 * members + 114 * holder + 10] ^= 1;
+        }
+    }
+
+    #[test]
+    fn a_dealer_that_seals_garbage_is_named_and_can_be_quarantined() {
+        let mut net = net(5, 3);
+        let down = net.gateway.advertise(1, &mut net.gateway_epoch).unwrap();
+        // Sensor 5 deals share pairs that no holder can open. The deal is
+        // well formed, so the gateway cannot tell.
+        for (sensor, frames) in down {
+            let index = usize::from(sensor) - 1;
+            let (kind, mut object) = net.sensors[index]
+                .on_frame(
+                    &frames[0],
+                    &[0, 0],
+                    &mut net.rng,
+                    &Signer,
+                    &mut net.sensor_epochs[index],
+                )
+                .unwrap()
+                .unwrap();
+            if sensor == 5 {
+                corrupt_sealed_shares(&mut object, 5);
+            }
+            for frame in net.sensors[index].seal_object(kind, &object).unwrap() {
+                net.gateway.on_frame(&frame).unwrap();
+            }
+        }
+        let down = net.gateway.close_dealing().unwrap();
+        net.exchange(down, &[]).unwrap();
+        // Every other participant reports sensor 5 with its masked input.
+        let complaints = net.gateway.aggregator().deal_complaints();
+        assert_eq!(complaints.len(), 1);
+        assert_eq!(complaints[&5], BTreeSet::from([1, 2, 3, 4]));
+        assert_eq!(
+            net.gateway.aggregator().suspect_dealers(),
+            BTreeSet::from([5])
+        );
+        for sensor in &net.sensors[..4] {
+            assert_eq!(sensor.rejected_shares(), 1);
+        }
+
+        // The epoch cannot finish: sensor 5's self-mask seed has one share.
+        let down = net.gateway.freeze_roster(&Signer).unwrap();
+        net.exchange(down, &[]).unwrap();
+        let down = net.gateway.relay_echoes().unwrap();
+        net.exchange(down, &[]).unwrap();
+        assert!(matches!(
+            net.gateway.finalize(&Signer),
+            Err(Error::Threshold {
+                got: 1,
+                required: 3
+            })
+        ));
+
+        // The operator quarantines the named dealer. The next epoch runs
+        // without it and is exact.
+        net.gateway.aggregator_mut().abort_epoch();
+        net.gateway.aggregator_mut().quarantine(5).unwrap();
+        assert!(net.gateway.aggregator_mut().quarantine(9).is_err());
+        let down = net.gateway.advertise(2, &mut net.gateway_epoch).unwrap();
+        for (sensor, frames) in down {
+            let index = usize::from(sensor) - 1;
+            let (kind, object) = net.sensors[index]
+                .on_frame(
+                    &frames[0],
+                    &[0, 0],
+                    &mut net.rng,
+                    &Signer,
+                    &mut net.sensor_epochs[index],
+                )
+                .unwrap()
+                .unwrap();
+            let mut result = Ok(None);
+            for frame in net.sensors[index].seal_object(kind, &object).unwrap() {
+                result = net.gateway.on_frame(&frame);
+            }
+            assert_eq!(result.is_err(), sensor == 5);
+            if sensor == 5 {
+                assert_eq!(result, Err(Error::Quarantined));
+            }
+        }
+        let down = net.gateway.close_dealing().unwrap();
+        assert_eq!(down.len(), 4);
+        net.exchange(down, &[]).unwrap();
+        assert!(net.gateway.aggregator().deal_complaints().is_empty());
+        let down = net.gateway.freeze_roster(&Signer).unwrap();
+        net.exchange(down, &[]).unwrap();
+        let down = net.gateway.relay_echoes().unwrap();
+        net.exchange(down, &[]).unwrap();
+        let attestation = net.gateway.finalize(&Signer).unwrap().0;
+        assert_eq!(attestation.aggregate, vec![100, 10]);
+        assert_eq!(attestation.survivor_bitmap, 0b01111);
+        net.gateway.aggregator_mut().release_quarantine(5);
+        assert!(net.gateway.aggregator().quarantined().is_empty());
+    }
+
+    #[test]
+    fn complaints_below_the_collusion_bound_do_not_name_a_dealer() {
+        // Five sensors with threshold four tolerate two colluding sensors,
+        // so two complaints may both be lies.
+        let mut net = net(5, 4);
+        let down = net.gateway.advertise(1, &mut net.gateway_epoch).unwrap();
+        net.exchange(down, &[]).unwrap();
+        net.gateway.close_dealing().unwrap();
+        let aggregator = net.gateway.aggregator_mut();
+        aggregator
+            .record_complaints(1, &BTreeSet::from([3]))
+            .unwrap();
+        aggregator
+            .record_complaints(2, &BTreeSet::from([3, 4]))
+            .unwrap();
+        assert!(aggregator.suspect_dealers().is_empty());
+        aggregator
+            .record_complaints(5, &BTreeSet::from([3]))
+            .unwrap();
+        assert_eq!(aggregator.suspect_dealers(), BTreeSet::from([3]));
+        // One report per participant; nobody reports itself or a stranger.
+        assert_eq!(
+            aggregator.record_complaints(1, &BTreeSet::from([4])),
+            Err(Error::DuplicateId)
+        );
+        assert_eq!(
+            aggregator.record_complaints(4, &BTreeSet::from([4])),
+            Err(Error::RosterMismatch)
+        );
+        assert_eq!(
+            aggregator.record_complaints(4, &BTreeSet::from([9])),
+            Err(Error::RosterMismatch)
+        );
+        assert_eq!(aggregator.deal_complaints()[&3].len(), 3);
+    }
+
+    #[test]
+    fn a_holder_that_reports_too_many_dealers_is_set_aside() {
+        // Five sensors with threshold three: the collusion bound is zero
+        // and the attribution rule assumes at most one faulty sensor.
+        let mut net = net(5, 3);
+        let down = net.gateway.advertise(1, &mut net.gateway_epoch).unwrap();
+        net.exchange(down, &[]).unwrap();
+        net.gateway.close_dealing().unwrap();
+        let aggregator = net.gateway.aggregator_mut();
+        assert_eq!(aggregator.fault_bound(), 1);
+        // Sensor 2 reports every other dealer. No dealer is named; the
+        // reporter is.
+        aggregator
+            .record_complaints(2, &BTreeSet::from([1, 3, 4, 5]))
+            .unwrap();
+        assert!(aggregator.suspect_dealers().is_empty());
+        assert_eq!(aggregator.suspect_holders(), BTreeSet::from([2]));
+        // One further complaint about one dealer resolves nothing: either
+        // end of that pair, or the relay, may be at fault.
+        aggregator
+            .record_complaints(1, &BTreeSet::from([3]))
+            .unwrap();
+        assert!(aggregator.suspect_dealers().is_empty());
+        assert_eq!(aggregator.deal_complaints()[&3], BTreeSet::from([1, 2]));
+        // A second honest holder settles it, whatever sensor 2 said.
+        aggregator
+            .record_complaints(4, &BTreeSet::from([3]))
+            .unwrap();
+        assert_eq!(aggregator.suspect_dealers(), BTreeSet::from([3]));
+        assert_eq!(aggregator.suspect_holders(), BTreeSet::from([2]));
+    }
+
+    #[test]
+    fn a_masked_input_with_an_invalid_complaint_is_not_recorded() {
+        let mut net = net(5, 3);
+        let down = net.gateway.advertise(1, &mut net.gateway_epoch).unwrap();
+        net.exchange(down, &[]).unwrap();
+        let down = net.gateway.close_dealing().unwrap();
+        // Sensor 1 appends a complaint that names itself; sensor 2 one that
+        // names a sensor outside the roster.
+        for (sensor, bitmap) in [(1u16, 0b00001u64), (2, 1 << 8)] {
+            let index = usize::from(sensor) - 1;
+            let mut answer = None;
+            for frame in &down[&sensor] {
+                answer = net.sensors[index]
+                    .on_frame(
+                        frame,
+                        &[7, 7],
+                        &mut net.rng,
+                        &Signer,
+                        &mut net.sensor_epochs[index],
+                    )
+                    .unwrap()
+                    .or(answer);
+            }
+            let (kind, mut object) = answer.unwrap();
+            assert_eq!(kind, ObjectKind::MaskedInput);
+            object.extend_from_slice(&bitmap.to_le_bytes());
+            let mut result = Ok(None);
+            for frame in net.sensors[index].seal_object(kind, &object).unwrap() {
+                result = net.gateway.on_frame(&frame);
+            }
+            assert_eq!(result, Err(Error::RosterMismatch));
+        }
+        assert!(net.gateway.aggregator().deal_complaints().is_empty());
+        // Neither input was accepted: the remaining three sensors are the
+        // survivors, and sensors 1 and 2 count as dropouts.
+        let rest: BTreeMap<NodeId, Vec<Vec<u8>>> =
+            down.into_iter().filter(|(sensor, _)| *sensor > 2).collect();
+        net.exchange(rest, &[]).unwrap();
+        net.gateway.freeze_roster(&Signer).unwrap();
+        assert_eq!(
+            net.gateway
+                .aggregator()
+                .signed_roster()
+                .unwrap()
+                .roster
+                .survivors,
+            BTreeSet::from([3, 4, 5])
+        );
+        // A complaint is refused outside the collecting round.
+        assert_eq!(
+            net.gateway
+                .aggregator_mut()
+                .record_complaints(3, &BTreeSet::from([4])),
+            Err(Error::InvalidState)
+        );
+    }
+
+    #[test]
+    fn quarantine_keeps_a_quorum_of_dealers() {
+        let mut net = net(5, 3);
+        let aggregator = net.gateway.aggregator_mut();
+        aggregator.quarantine(1).unwrap();
+        aggregator.quarantine(2).unwrap();
+        // Repeating a quarantine changes nothing; a third would leave two
+        // dealers for a threshold of three.
+        aggregator.quarantine(2).unwrap();
+        assert_eq!(
+            aggregator.quarantine(3),
+            Err(Error::Threshold {
+                got: 2,
+                required: 3
+            })
+        );
+        assert_eq!(aggregator.quarantined(), &BTreeSet::from([1, 2]));
+        // Quarantine applies to the epoch being dealt as well.
+        let down = net.gateway.advertise(1, &mut net.gateway_epoch).unwrap();
+        assert!(matches!(net.exchange(down, &[]), Err(Error::Quarantined)));
+    }
+
+    #[test]
+    fn the_complaint_bitmap_has_one_encoding() {
+        let input = vec![2u8; 1 + 8 + 32];
+        assert_eq!(
+            split_masked_input(&input).unwrap(),
+            (&input[..], BTreeSet::new())
+        );
+        let mut with = input.clone();
+        with.extend_from_slice(&0b10100u64.to_le_bytes());
+        assert_eq!(
+            split_masked_input(&with).unwrap(),
+            (&input[..], BTreeSet::from([3, 5]))
+        );
+        // An empty bitmap must be left out, and no other length is valid.
+        let mut empty = input.clone();
+        empty.extend_from_slice(&[0; 8]);
+        assert_eq!(split_masked_input(&empty), Err(Error::InvalidFrame));
+        assert_eq!(
+            split_masked_input(&with[..with.len() - 1]),
+            Err(Error::InvalidFrame)
+        );
+        assert_eq!(split_masked_input(&[]), Err(Error::InvalidFrame));
     }
 
     #[test]

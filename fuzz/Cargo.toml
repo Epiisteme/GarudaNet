@@ -68,3 +68,9 @@ name = "fuzz_link"
 path = "fuzz_targets/fuzz_link.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "fuzz_core_mask_keys"
+path = "fuzz_targets/fuzz_core_mask_keys.rs"
+test = false
+doc = false

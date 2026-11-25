@@ -1,0 +1,223 @@
+{
+  "vsId": 42,
+  "algorithm": "ML-DSA",
+  "mode": "keyGen",
+  "revision": "FIPS204",
+  "isSample": false,
+  "testGroups": [
+    {
+      "tgId": 1,
+      "testType": "AFT",
+      "parameterSet": "ML-DSA-44",
+      "tests": [
+        {
+          "tcId": 1,
+          "seed": "7194B13C95231010AFD2C909992BD2003BA6F437C3886BDBE3F6B867A14BA161"
+        },
+        {
+          "tcId": 2,
+          "seed": "2EBE5A4123398DFBCD5BDF0A42EBDD03112BE3BC88A6E9B78D93120AB8D0120E"
+        },
+        {
+          "tcId": 3,
+          "seed": "2AA7609556919CCE9893561BB4120CDD9CFF12734267A8CCB4B2D2CA93066E1E"
+        },
+        {
+          "tcId": 4,
+          "seed": "5506D95C5C36BA3B22F1B237D8B8EDEBE81554745188E7E0A4AD671798820482"
+        },
+        {
+          "tcId": 5,
+          "seed": "AC83349C89E58131FD8D2DFC933B966C71F20614A220ECB99C7203710B9EFB26"
+        },
+        {
+          "tcId": 6,
+          "seed": "E0C3AF912D78950DC960D7474DC7B930D76E620D51E41CF9E15726B2A1751391"
+        },
+        {
+          "tcId": 7,
+          "seed": "465D3CCD2A180714B05DE7192CFD27C47AB53D37C8C3C728A1C11317B0CE895D"
+        },
+        {
+          "tcId": 8,
+          "seed": "EACE11DCE6D25D4E8B35AC58E8E2B68D3A65EC6E88411BDAF353227E602BD839"
+        },
+        {
+          "tcId": 9,
+          "seed": "5C4C6FD87DBC03B72EF802F76E31087EE4625AD9F7196501E4CB48B1C3CEFFA7"
+        },
+        {
+          "tcId": 10,
+          "seed": "0E422CE433EE6E9B9C640C2C3B9CFEA51CD2BAAAF5538E3FC7E1CB4456052165"
+        },
+        {
+          "tcId": 11,
+          "seed": "439DD31206C9022BAB92924FBD63BCD2475B6C407CB207748261D1999BEABFAD"
+        },
+        {
+          "tcId": 12,
+          "seed": "C9AD6F9FC1C9B02F294DFF7BD3EAA72A59B9092418BA2B1E62785CC07D999D53"
+        },
+        {
+          "tcId": 13,
+          "seed": "7A25F0F2317E1F6C8AF549393EFA2033008DBA451330F9B5A09E07EED0957369"
+        },
+        {
+          "tcId": 14,
+          "seed": "16A8B3221CCAD750D88C8E99592D77ADEFB1BC062ED186248AEAE09DFB6F4F8D"
+        },
+        {
+          "tcId": 15,
+          "seed": "AEC3B6920F4E6F4F54BC1897C6FAECBFDDBA3FAFA7E259297D69510C13F00616"
+        },
+        {
+          "tcId": 16,
+          "seed": "C9766D2443BE6C0263AADB0666C410AAAD8A66E5D574FC59A03DD2E21ECD3FA0"
+        },
+        {
+          "tcId": 17,
+          "seed": "84FFE91DF0D9A06DF8D882B739FB5D8FC54D3170D3E7E86342E0CCD2EB17440C"
+        },
+        {
+          "tcId": 18,
+          "seed": "F6CC76A94DA8F7937A5C9B71D36217F4BA26D7B544EA204ABE35B4CFF16EE952"
+        },
+        {
+          "tcId": 19,
+          "seed": "E5107D979E6571CFF1200032F607AB2AF28AEC18BA1952F008B7197424D89BD4"
+        },
+        {
+          "tcId": 20,
+          "seed": "147BB5AD367F4E24766D05CE134E08AB2F4C3E482EA1BEE0961C0496C6F08C8A"
+        },
+        {
+          "tcId": 21,
+          "seed": "24811A03D8D507EFF2BD581BE213FD54BD29CF577C63E948CF2B655F2608A305"
+        },
+        {
+          "tcId": 22,
+          "seed": "C9166C5021129FA38DB30E670FEBF814A1EC71760B2E060A451FCD1254240A78"
+        },
+        {
+          "tcId": 23,
+          "seed": "2ECC528F573715E6ACF8DB7FA57BB79B959A27DBBD8E4E5F579CFE0E332F669F"
+        },
+        {
+          "tcId": 24,
+          "seed": "4B887242A66BD665EACBA74079D7396A50CE0362E6D5D487BD5C190DE538EF1D"
+        },
+        {
+          "tcId": 25,
+          "seed": "737018B30354E77AD4D36D98AE629158B3291DE4D0FA0438B33BC9AC4BCDD3D7"
+        }
+      ]
+    },
+    {
+      "tgId": 2,
+      "testType": "AFT",
+      "parameterSet": "ML-DSA-65",
+      "tests": [
+        {
+          "tcId": 26,
+          "seed": "A991FD42B071D49C48AE3E75C647459E0DAAD1E1BA356A04801912D3294BCFF8"
+        },
+        {
+          "tcId": 27,
+          "seed": "494F29AD1C93ABB2B9545BD14CC575A98ECD3062137B439B49EB1A8CC6652FC6"
+        },
+        {
+          "tcId": 28,
+          "seed": "C4EC434D7FEDDCBFF68B77A80E45935F3E363289A493E49ACBAE366E5C6B3D01"
+        },
+        {
+          "tcId": 29,
+          "seed": "37EB816D244578E6DE586AD200BCA1DA2ACFA6B0443E024B1A94E43AB08F8794"
+        },
+        {
+          "tcId": 30,
+          "seed": "F7BA5BEE3E1EF18905C788FC6F9FB838B3E346F4B2908E8585269297098CAFFB"
+        },
+        {
+          "tcId": 31,
+          "seed": "3CAF99A3E33B5BF5BF133760DCB35E79D7C7F542126DA7A8E50F1F8EE32EAFD4"
+        },
+        {
+          "tcId": 32,
+          "seed": "D315E80BD75DF48CB68B90968739EA0D2A341DD744F195BD160571B414931FA7"
+        },
+        {
+          "tcId": 33,
+          "seed": "910B4E8BAE0CA006A536502938A5552AA0F363C6A5410712BB5F6814BDE0782B"
+        },
+        {
+          "tcId": 34,
+          "seed": "73EB59029CC39C4AFD32E675B302ECF6EF79A61D22A96C3DD94CA6181E02F07E"
+        },
+        {
+          "tcId": 35,
+          "seed": "71FCE07AE3CB11B522AF23931B0ED0DBA1054C5441C4AAA9F050EF54738EB286"
+        },
+        {
+          "tcId": 36,
+          "seed": "074750305D5D6013D0CF39561A7208A52EA98E742C5DC77610692D83AB78ECB7"
+        },
+        {
+          "tcId": 37,
+          "seed": "C32FB05C74B63B42DB3313CA83521C0F536753C1F05B76A816D0A57A60CCBC18"
+        },
+        {
+          "tcId": 38,
+          "seed": "20003875C4D1F9FF6A4D621A0645B247B20D50052DBD546F60463E1E44E23441"
+        },
+        {
+          "tcId": 39,
+          "seed": "1C8EB5A91D831A988D8F80164FE96FFDE6E22B58C3442509A4F5A84A9C555F82"
+        },
+        {
+          "tcId": 40,
+          "seed": "9F70809CFA4FE387292C7D192D6F14D0E49C16CF86D9449724F5BF278C5C4141"
+        },
+        {
+          "tcId": 41,
+          "seed": "223AE03541DB28E5C41D163CC1014FC8C00AC8FB5A72C837F21BAD9F017E7C69"
+        },
+        {
+          "tcId": 42,
+          "seed": "AD7EA54DB9597933AF241D03287C3DAF2AE9CFB50E3A08F1D62C9B209F858907"
+        },
+        {
+          "tcId": 43,
+          "seed": "61671DB7D80E55B58B8DB6BE1F71492BBDA55055B0B07DB5EEB86C78FDF03AC7"
+        },
+        {
+          "tcId": 44,
+          "seed": "1CA2A77BBA4831C2BE03D74E86E83786F439B746FA12CF58E87CF76B18613FA6"
+        },
+        {
+          "tcId": 45,
+          "seed": "7168CE15C6AB96C3FEBD63AC5BCA2C08A24D81401086BCF132C67F86C3D3B951"
+        },
+        {
+          "tcId": 46,
+          "seed": "CED0BDB68764542083119DEEC6ABB4597DB8926F40BEEE6B342CB10D79FD444C"
+        },
+        {
+          "tcId": 47,
+          "seed": "08F819F6EAAA10FD7AB8753DA446F3B581ACD2C45F1874EF1189A9B30310D5F0"
+        },
+        {
+          "tcId": 48,
+          "seed": "567D2F49919D74B28AC41016ADCE8637A83DB24CBA95EDD8DA8FDF25235F6058"
+        },
+        {
+          "tcId": 49,
+          "seed": "56BDD9D2771BB95E53AF1196AB46DC13637AF61361100EF07B2A3DD5292A00EA"
+        },
+        {
+          "tcId": 50,
+          "seed": "D40A2D14C087DC931760453DBE3F7EC376A318AADC164C1282051243959CF453"
+        }
+      ]
+    }
+  ]
+}

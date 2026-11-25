@@ -53,8 +53,8 @@ const SELF_MASK: u8 = 1;
 const RECOVERY: u8 = 2;
 const SHARE_DIRECTION: u8 = 2;
 
-const KDF_LABEL: &[u8] = b"EPICWSN-v1/kdf";
-const MAC_LABEL: &[u8] = b"EPICWSN-v1/mac";
+pub(crate) const KDF_LABEL: &[u8] = b"EPICWSN-v1/kdf";
+pub(crate) const MAC_LABEL: &[u8] = b"EPICWSN-v1/mac";
 const PAIR_MASK_LABEL: &[u8] = b"EPICWSN-v1/pair-mask";
 const SHARE_WRAP_LABEL: &[u8] = b"share-wrap";
 const SHARE_WRAP_AAD_LABEL: &[u8] = b"EPICWSN-v1/share-wrap";
@@ -108,7 +108,7 @@ pub trait PairwiseRoots {
     fn derive(&mut self, peer: u16, parts: &[&[u8]], output: &mut [u8]) -> Result<()>;
 }
 
-fn xof_keyed(secret: &[u8], parts: &[&[u8]], output: &mut [u8]) {
+pub(crate) fn xof_keyed(secret: &[u8], parts: &[&[u8]], output: &mut [u8]) {
     let mut state = AsconXof128::default();
     state.update(secret);
     for part in parts {
@@ -117,20 +117,20 @@ fn xof_keyed(secret: &[u8], parts: &[&[u8]], output: &mut [u8]) {
     state.finalize_xof().read(output);
 }
 
-fn bit(id: u16) -> u64 {
+pub(crate) fn bit(id: u16) -> u64 {
     1u64 << (id - 1)
 }
 
-fn valid_id(id: u16) -> bool {
+pub(crate) fn valid_id(id: u16) -> bool {
     (1..=MAX_MEMBERS as u16).contains(&id)
 }
 
-fn contains(set: u64, id: u16) -> bool {
+pub(crate) fn contains(set: u64, id: u16) -> bool {
     valid_id(id) && set & bit(id) != 0
 }
 
 /// Member identifiers of a bitmap in ascending order.
-fn ids(set: u64) -> impl Iterator<Item = u16> {
+pub(crate) fn ids(set: u64) -> impl Iterator<Item = u16> {
     (1..=MAX_MEMBERS as u16).filter(move |id| set & bit(*id) != 0)
 }
 
@@ -286,7 +286,7 @@ fn secret_commitment(context: &[u8; 13], secret: &[u8; SEED_BYTES]) -> Digest {
 }
 
 /// Constant-time equality for tags and commitments.
-fn ct_eq(left: &[u8], right: &[u8]) -> bool {
+pub(crate) fn ct_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
     }
@@ -647,6 +647,18 @@ impl<const M: usize> SensorSecAgg<M> {
     /// Highest epoch this node has dealt. Persist it in monotonic storage.
     pub fn last_epoch(&self) -> u32 {
         self.last_epoch
+    }
+
+    /// Bitmap of the dealers whose share pair this node holds in the round
+    /// in progress, the node itself included. A participant that is missing
+    /// here either sent this node nothing or sent a pair that did not open
+    /// or did not match its commitments.
+    pub fn held_dealers(&self) -> u64 {
+        if self.round.active {
+            self.round.held_from
+        } else {
+            0
+        }
     }
 
     /// Epoch of the round in progress, if this node has dealt and has

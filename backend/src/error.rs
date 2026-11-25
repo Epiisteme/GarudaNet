@@ -36,6 +36,8 @@ pub enum Error {
     Entropy,
     #[error("conflicting survivor roster for one epoch")]
     Equivocation,
+    #[error("member is quarantined")]
+    Quarantined,
 }
 
 pub type Result<T> = core::result::Result<T, Error>;

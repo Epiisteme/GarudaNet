@@ -29,10 +29,11 @@ aggregation, an Axum/Tokio gateway, and an interactive operations console.
 | Accumulator (§9) | Domain-separated Merkle tree, chained epoch digest, membership witnesses, adjacency-based non-membership witnesses |
 | Aggregator/GW (§10) | Epoch state machine, signed attestation, gateway membership/threshold/dimension/replay policy, Tokio/Axum JSON control plane |
 | Persistence (§10.2) | Hardware-authenticated hash-chain journal, disruption-safe A/B slots, monotonic epoch/version floors, boot recovery proofs, and verified reset key erasure |
-| Embedded core | Independent allocation-free `no_std` crate with fixed-capacity frames, replay state, TRNG health tests, opaque protected-key handles, Zephyr/RIOT adapter contracts, a complete sensor-side M1-M4 join (a 9,374-byte reassembly buffer, in-place parsers and a state machine that interoperates with the host gateway), and the sensor side of the aggregation rounds: the deal, mask, echo and release state machine over fixed arrays, the framed link, and a driver that turns downlink frames into uplink objects, byte-compatible with the host |
+| Embedded core | Independent allocation-free `no_std` crate with fixed-capacity frames, replay state, TRNG health tests, opaque protected-key handles, Zephyr/RIOT adapter contracts, a complete sensor-side M1-M4 join (a 9,374-byte reassembly buffer, in-place parsers and a state machine that interoperates with the host gateway), the sensor side of mask-key establishment over a protected KEM store, and the sensor side of the aggregation rounds: the deal, mask, echo and release state machine over fixed arrays, the framed link, and a driver that turns downlink frames into uplink objects, byte-compatible with the host |
 | Revocation & rejoin | Epoch-scoped revocation list distribution, max CRL size, offline-sensor policy, make-before-break rekey wired to management message profile (ManagementPayload) |
 | Threat model | Documented in `security/threat-model.md` — assets (A1–A12), adversaries (ADV-1–ADV-6), explicit non-goals (NG-1–NG-6), and claim→assumption mapping |
-| Fuzz testing | Nine cargo-fuzz targets: frame open, join decode, fragment reassembly, journal recover, gateway verify, secure-aggregation and mask-key decoders with round-trip checks, the embedded join parsers with a differential reassembly check against the host, the embedded aggregation rounds checked step by step against the host sensor, and the framed link with the host and core receivers checked against each other; property test for "AEAD fail ⇒ no replay commit" |
+| Fuzz testing | Ten cargo-fuzz targets: frame open, join decode, fragment reassembly, journal recover, gateway verify, secure-aggregation and mask-key decoders with round-trip checks, the embedded join parsers with a differential reassembly check against the host, the embedded aggregation rounds checked step by step against the host sensor, the framed link with the host and core receivers checked against each other, and the embedded mask-key establishment checked against the host sensor; property test for "AEAD fail ⇒ no replay commit" |
+| Known-answer tests | NIST ACVP vectors for ML-KEM-512, ML-DSA-44, ML-DSA-65, Ascon-AEAD128, Ascon-Hash256 and Ascon-XOF128 run against the locked crate versions (`backend/tests/acvp_kat.rs`; vectors and their provenance under `backend/tests/vectors/acvp/`). This is a run of published vectors, not a validation certificate |
 | Doctoral research profile | Attested private bounds, full-vector manifests, robust private-shard aggregation, fresh-secret group ratchet, unified crash recovery, authenticated adaptive policy, canonical CBOR/CoAP protected objects, TVLA analysis and an executable 5/16/32/64-node benchmark |
 
 The default parameter profile is `n=32`, `t=22`, `d=4`, `R=2^32`, a
@@ -67,14 +68,29 @@ host gateway and host sensors over frames and compares the core's deal,
 masked input, echoes and release with the host's byte for byte. At `n = 32`
 the core needs 15.3 kB of static memory for the rounds. That figure comes
 from `size_of` on a host. Nothing here has run on a microcontroller or over
-a radio, and the sensor side of mask-key establishment is still host only:
-the core is handed its pairwise roots.
+a radio.
 
-Two liveness limits are worth knowing. A dealer that seals garbage to its
-share holders makes the epoch fail, and the gateway cannot tell which dealer
-it was: holders skip the bad shares and report nothing. And the gateway
-chooses epoch numbers, so it can exhaust a sensor's epoch counter. Neither
-affects privacy.
+The core also runs the sensor side of mask-key establishment
+(`crates/garudanet-core/src/mask_keys.rs`). It takes advertisements one at a
+time, encapsulates to a peer as soon as that peer's key verifies, and keeps a
+32-byte digest of each key, so no peer key is stored. The ML-KEM key, the
+shared secrets and the roots stay behind a store trait.
+`backend/tests/core_mask_keys.rs` establishes roots between core and host
+sensors over ML-KEM-512 and ML-DSA-44 and then aggregates on them. With the
+join and the rounds, the whole sensor side of the protocol now runs without
+allocation. The sensor that encapsulates to all 31 peers needs a 26.3 kB
+buffer for its bundle, which is the largest object a sensor ever builds.
+
+A dealer that seals share pairs its holders cannot open still makes that
+epoch fail, but it is no longer anonymous. Holders report the dealers whose
+pairs they could not use with their masked input. The aggregator names a
+dealer reported by more holders than may be faulty (the collusion bound of
+the roster, and at least one), sets aside a holder that reports more dealers
+than that, and leaves a lone complaint unresolved. An operator can
+quarantine a named dealer so that later epochs run without it. A complaint
+reveals nothing the gateway does not already hold. One liveness
+limit remains: the gateway chooses epoch numbers, so it can exhaust a
+sensor's epoch counter.
 
 ## Verification
 
@@ -95,7 +111,8 @@ scripts/run-fuzz.sh 300         # nightly toolchain and cargo-fuzz
 
 `backend/tests/core_join.rs` runs the embedded core's join state machine
 against the host gateway, with every object fragmented and reassembled in the
-core's fixed buffer. `backend/tests/core_secagg.rs` does the same for the
+core's fixed buffer. `backend/tests/core_mask_keys.rs` does the same for
+mask-key establishment, and `backend/tests/core_secagg.rs` for the
 aggregation rounds: core sensors, alone and mixed with host sensors, run
 whole epochs against the host gateway over the framed link, with dropouts,
 a misbehaving gateway, lost and reordered fragments and a sensor reset.

@@ -28,6 +28,9 @@ use crate::{
 
 /// Bytes of the participant bitmap in front of the share deliveries.
 pub const PARTICIPANT_BITMAP_BYTES: usize = 8;
+/// Bytes of the complaint bitmap a masked input ends with when the sensor
+/// could not accept some dealer's share pair.
+pub const COMPLAINT_BITMAP_BYTES: usize = 8;
 
 /// Encoded length of the share-delivery object a sensor receives in a
 /// round with `participants` participants.
@@ -190,7 +193,18 @@ impl<const M: usize, const N: usize> SensorRounds<M, N> {
                         self.rejected_shares = self.rejected_shares.saturating_add(1);
                     }
                 }
-                let len = self.secagg.mask(participants, reading, env.roots, reply)?;
+                let mut len = self.secagg.mask(participants, reading, env.roots, reply)?;
+                // Participants whose share pair this sensor does not hold
+                // are reported with the masked input: eight more bytes,
+                // present only when there is something to report.
+                let complaints = participants & !self.secagg.held_dealers();
+                if complaints != 0 {
+                    reply
+                        .get_mut(len..len + COMPLAINT_BITMAP_BYTES)
+                        .ok_or(Error::Capacity)?
+                        .copy_from_slice(&complaints.to_le_bytes());
+                    len += COMPLAINT_BITMAP_BYTES;
+                }
                 Ok(Some((ObjectKind::MaskedInput, len)))
             }
             ObjectKind::SurvivorRoster => {

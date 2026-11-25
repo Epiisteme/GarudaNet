@@ -45,6 +45,61 @@ cargo check -p garudanet-core --target thumbv7em-none-eabihf
 cargo check -p garudanet-core --target wasm32-unknown-unknown
 ```
 
+## Sensor-side mask-key establishment
+
+`src/mask_keys.rs` runs the sensor side of pairwise root establishment for
+one generation. `SensorMaskKeys<M>` holds no secret: the ML-KEM key, the
+shared secrets and the roots stay behind `MaskKeyStore`, and the verified
+keys and certificate digests of the peers come from `PeerDirectory`.
+
+| Object | Bytes | Where it lives |
+| --- | ---: | --- |
+| own advertisement | 3,229 | caller buffer |
+| peer advertisement | 3,229 each | processed one at a time, not kept |
+| bundle to `k` higher peers | 2,430 + 770 k | caller buffer; 26,300 for sensor 1 of 32 |
+| delivery from a lower peer | 3,200 + 34 k | processed in place; at most 5,342 |
+| confirmation | 41 | caller buffer |
+
+Advertisements arrive in any order. For a higher-numbered peer the sensor
+verifies the signature, encapsulates at once, writes the ciphertext into
+that peer's slot of the bundle and keeps a 32-byte digest of the key. The
+800-byte keys of 31 peers, 24.8 kB, are never stored. When the last peer
+has advertised the sensor computes the digest of the whole set, stages the
+roots it encapsulated for and signs the bundle. A relay cannot shrink the
+roster by withholding an advertisement or a ciphertext: nothing is derived
+before the set is complete, and a root stays *staged* behind the store,
+usable for key confirmation only, until `finish`. `finish` requires a root
+with every peer and a confirmation for every root the sensor encapsulated,
+destroys the generation key, checks that it is gone, and only then commits
+the roots. Until that moment `PairwiseRoots::peers` of the store is empty
+and no aggregation round can start.
+
+A refused object leaves the state machine as it was, and a delivery that
+failed inside the store can be offered again. A failure of the store or the
+signature service while the bundle is completed is fatal for the
+generation: every later call is refused until `abort`, which destroys the
+staged roots and the generation key. The state machine holds no secret. A
+device that resets mid-establishment finds no committed root, and the next
+`begin` discards what was staged.
+
+The state machine is about 3.2 kB at `M = 32`. The bundle buffer dominates:
+the sensor with the lowest identifier needs 26.3 kB for it, the largest
+object any sensor builds, and the need falls by 770 bytes per position in
+the roster. Establishment runs once per mask-key generation.
+
+`backend/tests/core_mask_keys.rs` establishes roots between core sensors and
+host sensors with ML-KEM-512 and ML-DSA-44 under PA-issued certificates and
+then runs aggregation epochs on them, which succeed only if both
+implementations derived the same root for every pair. `fuzz_core_mask_keys`
+checks the core's verdict on advertisement sets against the host's, and
+then runs the ciphertext and confirmation steps against host peers: the
+core must accept exactly the unmodified objects, only on the same view of
+the advertised keys, and expose no root before `finish`.
+
+```sh
+cargo test -p garudanet --test core_mask_keys
+```
+
 ## Sensor-side aggregation rounds
 
 Three modules run the sensor side of an aggregation epoch without
@@ -139,16 +194,19 @@ What this does not show:
 - The replay window is 64 frames wide. A fragment that arrives more than 64
   frames late is refused and must be sent again.
 - The driver skips a share delivery that fails to open or to match its
-  commitment and keeps a count. It does not report the dealer, so a dealer
-  that seals garbage can make an epoch fail without being identified.
+  commitment, and reports the dealers whose pairs it does not hold in an
+  8-byte bitmap after its masked input. The gateway cannot check a
+  complaint; it counts them. `Aggregator::suspect_dealers` names a dealer
+  reported by more holders than may be faulty, `suspect_holders` a holder
+  that reports more dealers than that, and a lone complaint names nobody.
 - Epoch numbers come from the gateway and the counter only moves forward.
   A gateway can therefore use up a sensor's counter. The gateway controls
   liveness in any case; this adds that the damage outlasts a rekey.
 - A signed roster that fails verification uses up the roster of that epoch
   for the sensor: the link delivers one object of each kind per epoch.
-- The sensor side of mask-key establishment is host only
-  (`backend/src/mask_keys.rs`). The core is handed its roots through
-  `RootTable::install`.
+- The objects of mask-key establishment are signed end to end but are not
+  carried on the framed link in this repository; the tests hand them over
+  as bytes.
 
 The application supplies implementations of `Radio`, `RawEntropy`,
 `AtomicSlots`, `MonotonicStorage`, `ProtectedKeyStore`,

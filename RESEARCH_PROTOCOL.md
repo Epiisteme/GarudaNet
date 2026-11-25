@@ -7,7 +7,11 @@
 2. A fresh ML-KEM-derived group ratchet restores future key secrecy after an
    old epoch key is exposed, subject to fresh entropy and honest approval.
 3. Every injected crash point recovers either the prior committed state or the
-   complete successor; ambiguous counter/slot states fail closed.
+   complete successor. The hardware counter decides, as in the lifecycle
+   model: before the advance the old state boots, from the advance on
+   recovery rolls forward and reports whether erasure of the old generation
+   or the commit is still owed. No crash point strands the node, and a
+   journal phase that contradicts the counter is refused.
 4. Adaptive operation lowers the modeled energy proxy without crossing suite,
    threshold, redundancy, fragment or rekey security floors.
 5. Canonical CBOR + CoAP objects reduce wire bytes relative to the JSON gateway
@@ -28,22 +32,28 @@
    (`backend/src/transport.rs`, `backend/src/rounds.rs`). Sensor and
    gateway commit each epoch to a counter that survives a restart before
    they seal a frame for it, so a restart reuses no nonce.
+10. The allocation-free sensor core runs the sensor side of mask-key
+   establishment over a protected KEM store and derives the same roots as
+   the host sensor (`backend/tests/core_mask_keys.rs`).
+11. The locked versions of the ML-KEM, ML-DSA and Ascon crates reproduce
+   NIST's published ACVP vectors (`backend/tests/acvp_kat.rs`).
 
 ## Experiment matrix
 
 The executable host benchmark runs 5, 16, 32 and 64 aggregation members and
 reports median, p95 and worst elapsed time, pairwise state cost and aggregate
 correctness. It runs packet-loss cases at 0%, 5%, 15% and 30%, an authenticated
-adaptive-policy case, sixteen security cases, and the real
-five-witness ML-KEM/ML-DSA/Ascon transaction. Six of the cases exercise the
+adaptive-policy case, seventeen security cases, and the real
+five-witness ML-KEM/ML-DSA/Ascon transaction. Seven of the cases exercise the
 aggregation layer: a forged recovery share, an equivocating aggregator, a
 sensor that drops out and returns, an epoch carried entirely in frames with
 a corrupted and a repeated fragment, a deal presented in another sensor's
-name, and sensors of the embedded core aggregating next to host sensors.
-The scale rows also report the per-epoch wire cost of dealing, share
-delivery, roster echo and release, and the frames and bytes on the air for
-one sensor. A separate table reports the static memory of the rounds in the
-embedded core.
+name, sensors of the embedded core aggregating next to host sensors, and a
+dealer whose shares cannot be opened, which is named by its holders and
+quarantined. The scale rows also report the per-epoch wire cost of dealing,
+share delivery, roster echo and release, and the frames and bytes on the air
+for one sensor. A separate table reports the static memory of the rounds
+and of key establishment in the embedded core.
 
 Physical experiments use the same profile on Cortex-M4 and Cortex-M33 boards:
 cycles, peak stack, flash, calibrated energy, radio delivery/latency and TVLA.

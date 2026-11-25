@@ -1025,6 +1025,16 @@ fn a_forged_share_delivery_is_skipped_and_the_epoch_still_completes() {
         unreachable!()
     };
     assert_eq!(sensor.rounds.rejected_shares(), 1);
+    // The core sensor reported the dealer with its masked input. The
+    // complaint is recorded and names nobody: one report about one pair
+    // cannot tell the dealer from the holder or, as here, from the relay
+    // that corrupted the pair.
+    assert_eq!(
+        net.gateway.aggregator().deal_complaints(),
+        &BTreeMap::from([(2, BTreeSet::from([1]))])
+    );
+    assert!(net.gateway.aggregator().suspect_dealers().is_empty());
+    assert!(net.gateway.aggregator().suspect_holders().is_empty());
 
     let down = net.gateway.freeze_roster(&net.identity).unwrap();
     net.exchange(&down, &none);

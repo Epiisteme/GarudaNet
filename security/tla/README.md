@@ -46,6 +46,17 @@ The composite `Safety` invariant includes:
 - `ReplayWindowConsistent`
 - `AuthorizedCompleteUpdateOnly`
 - `DisruptionSafeUpdate`
+- `NoBootBelowEpochCounter`
+
+The last invariant was added after a mutation analysis of this model. A
+seeded fault that boots the old slot below the hardware epoch counter
+changed no variable that any other invariant read, so it passed. The model
+now records the booted epoch and the counter it was checked against
+(`bootEpoch`, `bootFloor`) on all three boot paths (`Restart`,
+`RestartRekey`, `ActivateUpdate`), and the fault is rejected. The invariant
+is a detector for a boot below the counter. In the unmodified model the
+two fields are always equal, and it says nothing about a boot above the
+counter.
 
 The three-node lifecycle profile also checks, under strong progress fairness,
 that pending epochs settle, durably prepared valid rekeys commit, recovery

@@ -414,17 +414,74 @@ pub enum CrashPhase {
     Committed,
 }
 
+/// What recovery still owes after it has chosen the state to boot.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryStep {
+    /// Nothing: the chosen state is complete.
+    Nothing,
+    /// The old generation's keys are not yet erased. They must be erased,
+    /// and the transition committed, before the node operates.
+    EraseOldKeysThenCommit,
+    /// The keys are erased; the commit record is still to be written.
+    Commit,
+}
+
+/// Outcome of recovery after a crash during a rekey.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recovered {
+    pub state: UnifiedCryptoState,
+    pub owed: RecoveryStep,
+}
+
+/// Chooses the state to boot after a crash during a rekey from `stable` to
+/// `candidate`. `hardware_counter` is the monotonic epoch counter and
+/// `phase` is the last step the journal recorded.
+///
+/// The counter decides, as in the lifecycle model. While it names the
+/// stable epoch the stable state boots (`Restart`) and the candidate, which
+/// may be torn, is not looked at. Once it names the candidate's epoch the
+/// stable state can never boot again, so recovery rolls forward
+/// (`RestartRekey`): the candidate must be a strict successor with the next
+/// generation and a fresh replay window, and the result says whether
+/// erasure of the old generation is still owed. Failing closed at that
+/// point would keep every safety invariant and strand the node. A journal
+/// phase that contradicts the counter, or a counter that names neither
+/// epoch, is refused.
 pub fn recover_interrupted_transition(
     stable: &UnifiedCryptoState,
     candidate: &UnifiedCryptoState,
+    hardware_counter: Epoch,
     phase: CrashPhase,
-) -> Result<UnifiedCryptoState> {
-    candidate.validate_successor(stable)?;
-    match phase {
-        CrashPhase::Prepared | CrashPhase::SlotWritten => Ok(stable.clone()),
-        CrashPhase::CounterAdvanced => Err(Error::Integrity),
-        CrashPhase::KeysErased | CrashPhase::Committed => Ok(candidate.clone()),
+) -> Result<Recovered> {
+    let advanced = !matches!(phase, CrashPhase::Prepared | CrashPhase::SlotWritten);
+    if !advanced {
+        if hardware_counter != stable.epoch {
+            return Err(Error::InvalidState);
+        }
+        return Ok(Recovered {
+            state: stable.clone(),
+            owed: RecoveryStep::Nothing,
+        });
     }
+    candidate.validate_successor(stable)?;
+    if candidate.epoch <= stable.epoch
+        || hardware_counter != candidate.epoch
+        || candidate.active_generation != stable.active_generation + 1
+        || candidate.pending_generation.is_some()
+        || candidate.replay.highest_sequence != 0
+        || candidate.replay.bitmap != 0
+    {
+        return Err(Error::Replay);
+    }
+    Ok(Recovered {
+        state: candidate.clone(),
+        owed: match phase {
+            CrashPhase::CounterAdvanced => RecoveryStep::EraseOldKeysThenCommit,
+            CrashPhase::KeysErased => RecoveryStep::Commit,
+            _ => RecoveryStep::Nothing,
+        },
+    })
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -815,6 +872,15 @@ pub struct CoreMemoryMeasurement {
     /// One radio frame in each direction.
     pub radio_frame_bytes: usize,
     pub total_bytes: usize,
+    /// Mask-key establishment, once per generation: the state machine.
+    pub key_setup_state_bytes: usize,
+    /// The bundle of the lowest-numbered sensor, which encapsulates to
+    /// every other member; the largest object of establishment.
+    pub key_setup_bundle_bytes: usize,
+    /// The largest delivery a sensor receives, and one advertisement.
+    pub key_setup_delivery_bytes: usize,
+    pub key_setup_advert_bytes: usize,
+    pub key_setup_total_bytes: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1195,6 +1261,11 @@ fn core_memory() -> Vec<CoreMemoryMeasurement> {
             let root_table_bytes = std::mem::size_of::<garudanet_core::RootTable<$members>>();
             let reply_buffer_bytes = garudanet_core::max_uplink_object_len($members);
             let radio_frame_bytes = 2 * std::mem::size_of::<garudanet_core::RadioFrame>();
+            let key_setup_state_bytes =
+                std::mem::size_of::<garudanet_core::SensorMaskKeys<$members>>();
+            let key_setup_bundle_bytes = garudanet_core::mask_key_bundle_len($members - 1);
+            let key_setup_delivery_bytes = garudanet_core::mask_key_delivery_len($members - 1);
+            let key_setup_advert_bytes = garudanet_core::MASK_KEY_ADVERT_BYTES;
             CoreMemoryMeasurement {
                 members: $members,
                 driver_bytes,
@@ -1205,6 +1276,14 @@ fn core_memory() -> Vec<CoreMemoryMeasurement> {
                     + root_table_bytes
                     + reply_buffer_bytes
                     + radio_frame_bytes,
+                key_setup_state_bytes,
+                key_setup_bundle_bytes,
+                key_setup_delivery_bytes,
+                key_setup_advert_bytes,
+                key_setup_total_bytes: key_setup_state_bytes
+                    + key_setup_bundle_bytes
+                    + key_setup_delivery_bytes
+                    + key_setup_advert_bytes,
             }
         }};
     }
@@ -1653,6 +1732,65 @@ fn embedded_core_rounds_case() -> Result<bool> {
     Ok(sound)
 }
 
+/// A dealer whose sealed share pairs no holder can open makes the epoch
+/// fail closed. Every other participant reports it with its masked input,
+/// the aggregator names it, and with the dealer quarantined the next epoch
+/// is exact.
+fn faulty_dealer_case() -> Result<bool> {
+    let mut cluster = FramedCluster::new(5, 3, &[2])?;
+    let none = BTreeSet::new();
+    let down = cluster.gateway.advertise(1, &mut cluster.gateway_epoch)?;
+    for mut answer in cluster.deliver(down)? {
+        if answer.0 == 5 {
+            for holder in 0..4 {
+                answer.2[77 + 66 * 5 + 114 * holder + 10] ^= 1;
+            }
+        }
+        for frame in cluster.seal(&answer)? {
+            cluster.gateway.on_frame(&frame)?;
+        }
+    }
+    let down = cluster.gateway.close_dealing()?;
+    cluster.exchange(down, &none)?;
+    let named = cluster.gateway.aggregator().suspect_dealers() == BTreeSet::from([5])
+        && cluster.gateway.aggregator().deal_complaints().get(&5)
+            == Some(&BTreeSet::from([1, 2, 3, 4]));
+    let down = cluster.gateway.freeze_roster(&cluster.signer)?;
+    cluster.exchange(down, &none)?;
+    let down = cluster.gateway.relay_echoes()?;
+    cluster.exchange(down, &none)?;
+    let failed_closed = matches!(
+        cluster.gateway.finalize(&cluster.signer),
+        Err(Error::Threshold { .. })
+    );
+    cluster.gateway.aggregator_mut().abort_epoch();
+    cluster.gateway.aggregator_mut().quarantine(5)?;
+
+    let down = cluster.gateway.advertise(2, &mut cluster.gateway_epoch)?;
+    let mut refused = false;
+    for answer in cluster.deliver(down)? {
+        for frame in cluster.seal(&answer)? {
+            match cluster.gateway.on_frame(&frame) {
+                Err(Error::Quarantined) if answer.0 == 5 => refused = true,
+                other => {
+                    other?;
+                }
+            }
+        }
+    }
+    let down = cluster.gateway.close_dealing()?;
+    cluster.exchange(down, &none)?;
+    let down = cluster.gateway.freeze_roster(&cluster.signer)?;
+    cluster.exchange(down, &none)?;
+    let down = cluster.gateway.relay_echoes()?;
+    cluster.exchange(down, &none)?;
+    let (attestation, _) = cluster.gateway.finalize(&cluster.signer)?;
+    Ok(named
+        && failed_closed
+        && refused
+        && attestation.aggregate == vec![1 + 2 + 3 + 4, 400 + 1 + 2 + 3 + 4])
+}
+
 fn security_cases() -> Result<Vec<SecurityCase>> {
     let signer = BenchmarkSigner { key: [0x42; 32] };
     let masked_commitment = [0x33; 32];
@@ -1719,20 +1857,82 @@ fn security_cases() -> Result<Vec<SecurityCase>> {
     };
     let staged = state.begin_rekey()?;
     let committed = staged.commit_rekey(2, [4; 32])?;
-    let crash_consistency =
-        [
-            CrashPhase::Prepared,
-            CrashPhase::SlotWritten,
-            CrashPhase::KeysErased,
-            CrashPhase::Committed,
-        ]
-        .into_iter()
-        .all(|phase| {
-            recover_interrupted_transition(&state, &committed, phase)
-                .and_then(|recovered| recovered.validate_successor(&state))
-                .is_ok()
-        }) && recover_interrupted_transition(&state, &committed, CrashPhase::CounterAdvanced)
-            .is_err();
+    // The hardware counter decides. While it names the stable epoch the
+    // stable state boots, even beside a torn candidate. Once it names the
+    // candidate's epoch recovery rolls forward and says what is still owed:
+    // erasure of the old generation, the commit, or nothing. No phase
+    // strands the node.
+    let recovered = |counter: Epoch, phase: CrashPhase| {
+        recover_interrupted_transition(&state, &committed, counter, phase)
+    };
+    let rolls = |phase: CrashPhase, owed: RecoveryStep| {
+        recovered(2, phase)
+            == Ok(Recovered {
+                state: committed.clone(),
+                owed,
+            })
+    };
+    let stays = |phase: CrashPhase| {
+        recovered(1, phase)
+            == Ok(Recovered {
+                state: state.clone(),
+                owed: RecoveryStep::Nothing,
+            })
+    };
+    let torn = UnifiedCryptoState {
+        epoch: 0,
+        ..committed.clone()
+    };
+    let no_stranding = stays(CrashPhase::Prepared)
+        && stays(CrashPhase::SlotWritten)
+        && recover_interrupted_transition(&state, &torn, 1, CrashPhase::SlotWritten).is_ok()
+        && rolls(
+            CrashPhase::CounterAdvanced,
+            RecoveryStep::EraseOldKeysThenCommit,
+        )
+        && rolls(CrashPhase::KeysErased, RecoveryStep::Commit)
+        && rolls(CrashPhase::Committed, RecoveryStep::Nothing);
+    // What recovery refuses: a journal phase that contradicts the counter,
+    // a counter that names neither epoch, the roles reversed, and
+    // candidates that are not the next generation at a later epoch with a
+    // fresh replay window.
+    let same_epoch = UnifiedCryptoState {
+        epoch: state.epoch,
+        replay: ReplaySnapshot {
+            epoch: state.epoch,
+            highest_sequence: 0,
+            bitmap: 0,
+        },
+        ..committed.clone()
+    };
+    let stale_window = UnifiedCryptoState {
+        replay: ReplaySnapshot {
+            epoch: committed.epoch,
+            highest_sequence: 4,
+            bitmap: 0xf,
+        },
+        ..committed.clone()
+    };
+    let skipped_generation = UnifiedCryptoState {
+        active_generation: committed.active_generation + 1,
+        erased_through_generation: committed.erased_through_generation + 1,
+        ..committed.clone()
+    };
+    let refused = [
+        recovered(2, CrashPhase::Prepared),
+        recovered(2, CrashPhase::SlotWritten),
+        recovered(1, CrashPhase::CounterAdvanced),
+        recovered(1, CrashPhase::Committed),
+        recovered(3, CrashPhase::CounterAdvanced),
+        recover_interrupted_transition(&committed, &state, 1, CrashPhase::CounterAdvanced),
+        recover_interrupted_transition(&state, &same_epoch, 1, CrashPhase::CounterAdvanced),
+        recover_interrupted_transition(&state, &stale_window, 2, CrashPhase::CounterAdvanced),
+        recover_interrupted_transition(&state, &skipped_generation, 2, CrashPhase::KeysErased),
+        recover_interrupted_transition(&state, &staged, 1, CrashPhase::CounterAdvanced),
+    ]
+    .iter()
+    .all(Result::is_err);
+    let crash_consistency = no_stranding && refused;
     let manifest = VectorManifest::build(&[1, 2, 3, 4], 8)?;
     let vector_consistency = manifest.0.verify(&manifest.1) == Ok(vec![1, 2, 3, 4]);
     let robust = coordinate_trimmed_mean(
@@ -1784,7 +1984,7 @@ fn security_cases() -> Result<Vec<SecurityCase>> {
         (
             "crash_consistency",
             crash_consistency,
-            "interrupted transitions recover old/new or fail closed",
+            "the counter decides: old state before the advance, roll forward after; none strands",
         ),
         (
             "vector_consistency",
@@ -1825,6 +2025,11 @@ fn security_cases() -> Result<Vec<SecurityCase>> {
             "embedded_core_rounds",
             embedded_core_rounds_case()?,
             "core sensors aggregate with host sensors; deal bytes identical",
+        ),
+        (
+            "faulty_dealer",
+            faulty_dealer_case()?,
+            "unopenable shares fail closed; dealer named, quarantined, next epoch exact",
         ),
     ]
     .into_iter()
@@ -2043,7 +2248,7 @@ mod tests {
             [5, 16, 32, 64]
         );
         assert!(report.security_cases.iter().all(|case| case.passed));
-        assert_eq!(report.security_cases.len(), 16);
+        assert_eq!(report.security_cases.len(), 17);
         assert!(report.scale.iter().all(|item| item.aggregate_correct));
         let normative = &report.scale[2];
         assert_eq!(
@@ -2064,6 +2269,8 @@ mod tests {
         assert_eq!(memory.members, 32);
         assert_eq!(memory.reply_buffer_bytes, 5_723);
         assert!(memory.total_bytes < 16 * 1024);
+        assert_eq!(memory.key_setup_bundle_bytes, 26_300);
+        assert!(memory.key_setup_total_bytes < 40 * 1024);
         assert!(report.physical.cortex_m4_cycles.is_none());
     }
 }
