@@ -113,6 +113,12 @@ scripts/run-secagg-model.sh     # TLC; needs scripts/fetch-tla-tools.sh once
 scripts/run-fuzz.sh 300         # nightly toolchain and cargo-fuzz
 ```
 
+`scripts/run-fuzz.sh` runs the targets one after another. Run them that way,
+or a few at a time: two one-hour campaigns that ran all targets at once, twenty
+sanitizer processes on twelve cores, stalled the host for minutes and lost
+processes to libFuzzer's per-execution timeout. Neither found a crash or a
+failed assertion, and neither counts as a completed campaign.
+
 `backend/tests/core_join.rs` runs the embedded core's join state machine
 against the host gateway, with every object fragmented and reassembled in the
 core's fixed buffer. `backend/tests/core_mask_keys.rs` does the same for
@@ -197,7 +203,7 @@ code-size evidence.
 | Side-channel baseline | `security/side-channel-baseline.md` |
 | External review checklist | `security/external-review-checklist.md` |
 | Scalability analysis | `security/scalability-analysis.md` |
-| Fuzz targets (7) | `fuzz/fuzz_targets/` |
+| Fuzz targets (10) | `fuzz/fuzz_targets/` |
 
 ## Full-stack development
 
