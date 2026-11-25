@@ -296,8 +296,9 @@ impl Aggregator {
     }
 
     /// Holders that reported more dealers than [`fault_bound`]
-    /// (Self::fault_bound) allows to be faulty. If the assumption holds,
-    /// such a holder is itself faulty, and its reports are set aside.
+    /// (Self::fault_bound) allows to be faulty. If the assumption holds and
+    /// the holder's deliveries were not corrupted on the way, such a holder
+    /// is itself faulty. Its reports are set aside either way.
     pub fn suspect_holders(&self) -> BTreeSet<NodeId> {
         let bound = self.fault_bound();
         let mut reported: BTreeMap<NodeId, usize> = BTreeMap::new();

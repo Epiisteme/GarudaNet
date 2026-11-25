@@ -82,13 +82,17 @@ allocation. The sensor that encapsulates to all 31 peers needs a 26.3 kB
 buffer for its bundle, which is the largest object a sensor ever builds.
 
 A dealer that seals share pairs its holders cannot open still makes that
-epoch fail, but it is no longer anonymous. Holders report the dealers whose
-pairs they could not use with their masked input. The aggregator names a
-dealer reported by more holders than may be faulty (the collusion bound of
-the roster, and at least one), sets aside a holder that reports more dealers
-than that, and leaves a lone complaint unresolved. An operator can
-quarantine a named dealer so that later epochs run without it. A complaint
-reveals nothing the gateway does not already hold. One liveness
+epoch fail, but its holders now report it with their masked input. The
+aggregator names a dealer reported by more holders than may be faulty (the
+collusion bound of the roster, and at least one), sets aside a holder that
+reports more dealers than that, and leaves complaints below the bound
+unresolved. An operator can quarantine a named dealer so that later epochs
+run without it. The naming has a gap: a dealer that corrupts the pairs of
+no more holders than the bound is reported and not named, and where
+`3t >= 2n + 2`, which includes the default profile, that many corrupted
+pairs are enough to make the epoch fail. The complaints then show a set of
+sensors that contains a faulty one, not which. A complaint discloses no
+secret. One liveness
 limit remains: the gateway chooses epoch numbers, so it can exhaust a
 sensor's epoch counter.
 

@@ -94,11 +94,17 @@ pub trait PeerDirectory {
 /// aggregation round cannot be started on a partial or unconfirmed set.
 pub trait MaskKeyStore: PairwiseRoots {
     /// Generates the generation's ML-KEM-512 key pair and exports the
-    /// public key.
+    /// public key. Every call starts a new attempt.
     fn generate_mask_key(
         &mut self,
         public_key: &mut [u8; ML_KEM_512_PUBLIC_KEY_BYTES],
     ) -> Result<()>;
+
+    /// The number of generation keys this store has generated. It changes
+    /// with every [`generate_mask_key`](Self::generate_mask_key), so a
+    /// state machine can tell whether the key and the staged roots behind
+    /// the store are still those of its own attempt.
+    fn mask_key_attempt(&self) -> u32;
 
     /// Encapsulates to a peer's verified public key, writes the ciphertext
     /// and keeps the shared secret pending for that peer.
@@ -285,6 +291,8 @@ pub struct SensorMaskKeys<const M: usize> {
     id: u16,
     cluster: u8,
     generation: u32,
+    /// The store's attempt counter after this machine generated its key.
+    attempt: u32,
     members: u64,
     own_key_hash: Digest,
     /// Digest of each peer's advertised key, at index `id - 1`.
@@ -368,7 +376,15 @@ impl<const M: usize> SensorMaskKeys<M> {
         // What an interrupted attempt left staged is not a root.
         store.discard_staged_roots()?;
         let mut public_key = [0u8; ML_KEM_512_PUBLIC_KEY_BYTES];
-        store.generate_mask_key(&mut public_key)?;
+        if let Err(error) = store.generate_mask_key(&mut public_key) {
+            // Whatever a failed generation left behind is destroyed.
+            store.erase_mask_key()?;
+            if !store.mask_key_erased()? {
+                return Err(Error::KeyErasure);
+            }
+            return Err(error);
+        }
+        let attempt = store.mask_key_attempt();
         advert[..2].copy_from_slice(&id.to_le_bytes());
         advert[2..7].copy_from_slice(&scope);
         advert[7..7 + ML_KEM_512_PUBLIC_KEY_BYTES].copy_from_slice(&public_key);
@@ -399,6 +415,7 @@ impl<const M: usize> SensorMaskKeys<M> {
                 id,
                 cluster,
                 generation,
+                attempt,
                 members,
                 own_key_hash: hash(&[PUBLIC_LABEL, &public_key]),
                 key_hashes: [[0; DIGEST_BYTES]; M],
@@ -415,10 +432,16 @@ impl<const M: usize> SensorMaskKeys<M> {
         ))
     }
 
+    /// The store must be this sensor's, for this generation, and still in
+    /// the attempt this state machine began: after a later `begin` on the
+    /// same store, the key and the staged roots behind it belong to the
+    /// later state machine, and this one may neither commit nor destroy
+    /// them.
     fn check_owner<K: MaskKeyStore>(&self, store: &K) -> Result<()> {
         if store.node() != self.id
             || store.cluster() != self.cluster
             || store.generation() != self.generation
+            || store.mask_key_attempt() != self.attempt
         {
             return Err(Error::InvalidState);
         }
@@ -738,8 +761,9 @@ impl<const M: usize> SensorMaskKeys<M> {
     /// Completes establishment: requires [`is_complete`](Self::is_complete),
     /// destroys the generation key, checks that it is gone, and only then
     /// commits the staged roots, which the store exposes for aggregation
-    /// from here on. If erasure fails nothing is committed, and `finish`
-    /// may be called again or the generation aborted.
+    /// from here on, and checks that the store now holds a root for every
+    /// peer and no other. If erasure or the commit fails nothing is
+    /// exposed, and `finish` may be called again or the generation aborted.
     pub fn finish<K: MaskKeyStore>(&mut self, store: &mut K) -> Result<()> {
         self.check_store(store)?;
         if !self.is_complete() {
@@ -750,13 +774,18 @@ impl<const M: usize> SensorMaskKeys<M> {
             return Err(Error::KeyErasure);
         }
         store.commit_roots()?;
+        if store.peers() != self.members & !bit(self.id) {
+            return Err(Error::InvalidState);
+        }
         self.closed = true;
         Ok(())
     }
 
     /// Abandons establishment: destroys the staged roots and the generation
-    /// key. Accepted in every state before a successful `finish`, and again
-    /// after a failed attempt to abort.
+    /// key. Accepted in every state before a successful `finish`, and may be
+    /// repeated. Once another attempt has begun on the same store it is
+    /// refused, so that an old state machine cannot destroy the new
+    /// attempt's key and roots.
     pub fn abort<K: MaskKeyStore>(&mut self, store: &mut K) -> Result<()> {
         self.check_owner(store)?;
         if self.closed && !self.failed {
@@ -807,7 +836,10 @@ pub(crate) mod test_support {
         secret: Option<[u8; 32]>,
         pending: [Option<[u8; 32]>; M],
         pub staged: StagedRoots<M>,
+        attempt: u32,
         pub erase_works: bool,
+        /// Fault injection: key generation fails.
+        pub fail_generate: bool,
         /// Fault injection: staging the root of this peer fails.
         pub fail_stage_for: Option<u16>,
         /// Fault injection: the next derivation from a staged root fails.
@@ -829,7 +861,9 @@ pub(crate) mod test_support {
                 secret: None,
                 pending: [None; M],
                 staged: StagedRoots::new(),
+                attempt: 0,
                 erase_works: true,
+                fail_generate: false,
                 fail_stage_for: None,
                 fail_derive_once: false,
             }
@@ -863,10 +897,19 @@ pub(crate) mod test_support {
                 b"toy-secret",
                 &[self.seed],
                 &self.generation().to_le_bytes(),
+                &self.attempt.to_le_bytes(),
             ]);
             *public_key = public_of(&secret);
             self.secret = Some(secret);
+            self.attempt += 1;
+            if self.fail_generate {
+                return Err(Error::InvalidState);
+            }
             Ok(())
+        }
+
+        fn mask_key_attempt(&self) -> u32 {
+            self.attempt
         }
 
         fn encapsulate_to(
@@ -1732,6 +1775,124 @@ mod tests {
             Err(Error::InvalidState)
         );
         assert_eq!(net.stores[3].peers(), 0b0111);
+    }
+
+    #[test]
+    fn a_state_machine_acts_only_on_its_own_attempt() {
+        // Sensor 1 has confirmed every pair and not finished. A second
+        // attempt then begins on the same store: the key and the staged
+        // roots behind it now belong to that attempt.
+        let mut net = begin(1);
+        establish_all_but_finish(&mut net);
+        assert!(net.sensors[0].is_complete());
+        let mut advert = [0u8; MASK_KEY_ADVERT_BYTES];
+        let (mut second, _) = SensorMaskKeys::<8>::begin(
+            &net.directory,
+            &mut net.stores[0],
+            &mut net.signers[0],
+            &mut advert,
+        )
+        .unwrap();
+        for j in 1..N {
+            second
+                .accept_advert(
+                    &net.adverts[j],
+                    &net.directory,
+                    &mut net.stores[0],
+                    &mut net.signers[0],
+                    &mut net.bundles[0],
+                )
+                .unwrap();
+        }
+        assert_eq!(net.stores[0].staged.peers(), 0b1110, "unconfirmed roots");
+        // The first state machine can neither commit them nor destroy them.
+        assert_eq!(
+            net.sensors[0].finish(&mut net.stores[0]),
+            Err(Error::InvalidState)
+        );
+        assert_eq!(
+            net.sensors[0].abort(&mut net.stores[0]),
+            Err(Error::InvalidState)
+        );
+        let mut confirm = [0u8; MASK_KEY_CONFIRM_BYTES];
+        assert_eq!(
+            net.sensors[0].accept_confirm(&confirm, &mut net.stores[0]),
+            Err(Error::InvalidState)
+        );
+        assert_eq!(net.stores[0].peers(), 0);
+        assert_eq!(net.stores[0].staged.peers(), 0b1110);
+        assert_eq!(net.stores[0].mask_key_erased(), Ok(false));
+        // The second attempt is unconfirmed and cannot finish either.
+        assert_eq!(second.finish(&mut net.stores[0]), Err(Error::InvalidState));
+        // An aborted state machine cannot reach into a later attempt.
+        second.abort(&mut net.stores[0]).unwrap();
+        second.abort(&mut net.stores[0]).unwrap();
+        let (mut third, _) = SensorMaskKeys::<8>::begin(
+            &net.directory,
+            &mut net.stores[0],
+            &mut net.signers[0],
+            &mut advert,
+        )
+        .unwrap();
+        assert_eq!(second.abort(&mut net.stores[0]), Err(Error::InvalidState));
+        assert_eq!(net.stores[0].mask_key_erased(), Ok(false));
+        third.abort(&mut net.stores[0]).unwrap();
+        confirm[0] = 2;
+        assert_eq!(
+            third.accept_confirm(&confirm, &mut net.stores[0]),
+            Err(Error::InvalidState)
+        );
+    }
+
+    #[test]
+    fn finish_exposes_all_roots_or_none() {
+        // The store cannot commit: its table already holds a root for one
+        // of the peers. Nothing is exposed, the key is gone, and the
+        // generation can be aborted.
+        let mut net = begin(1);
+        establish_all_but_finish(&mut net);
+        net.stores[1].table.install(4, &[9; 32]).unwrap();
+        assert_eq!(
+            net.sensors[1].finish(&mut net.stores[1]),
+            Err(Error::Duplicate)
+        );
+        assert_eq!(net.stores[1].peers(), 0b1000, "only what was there before");
+        assert_eq!(net.stores[1].staged.peers(), 0b1101);
+        assert_eq!(net.stores[1].mask_key_erased(), Ok(true));
+        assert_eq!(
+            net.sensors[1].finish(&mut net.stores[1]),
+            Err(Error::Duplicate)
+        );
+        net.sensors[1].abort(&mut net.stores[1]).unwrap();
+        assert_eq!(net.stores[1].staged.peers(), 0);
+        // A store that lost a staged root commits the rest; finish reports
+        // that the set is not the roster and does not close.
+        net.stores[2].staged.discard();
+        assert_eq!(
+            net.sensors[2].finish(&mut net.stores[2]),
+            Err(Error::InvalidState)
+        );
+        assert_eq!(net.stores[2].peers(), 0);
+        net.sensors[2].abort(&mut net.stores[2]).unwrap();
+    }
+
+    #[test]
+    fn a_failed_key_generation_leaves_no_generation_key() {
+        let directory = ToyDirectory::new(4);
+        let mut advert = [0u8; MASK_KEY_ADVERT_BYTES];
+        let mut store = ToyStore::<8>::new(1, 1, 1);
+        store.fail_generate = true;
+        let mut signer = ToySigner(1, None);
+        assert_eq!(
+            SensorMaskKeys::<8>::begin(&directory, &mut store, &mut signer, &mut advert).err(),
+            Some(Error::InvalidState)
+        );
+        assert_eq!(store.mask_key_erased(), Ok(true));
+        store.erase_works = false;
+        assert_eq!(
+            SensorMaskKeys::<8>::begin(&directory, &mut store, &mut signer, &mut advert).err(),
+            Some(Error::KeyErasure)
+        );
     }
 
     #[test]

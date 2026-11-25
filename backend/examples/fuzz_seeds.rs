@@ -320,7 +320,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let op = |source: u8, change: u8, a: u8, b: u8, c: u8| [source | change << 3, a, b, c];
     let plain = |source: u8| op(source, 0, 0, 0, 0);
     type Op = [u8; 4];
-    let seeds: [(&str, Vec<Op>, Op, Op); 12] = [
+    let seeds: [(&str, Vec<Op>, Op, Op); 13] = [
         ("complete", vec![plain(0), plain(1)], plain(0), plain(0)),
         ("reversed", vec![plain(1), plain(0)], plain(0), plain(0)),
         (
@@ -360,9 +360,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             plain(0),
             plain(0),
         ),
+        // The advertisement is 3,229 bytes; these cut it to 1,024 and
+        // extend it to 4,096.
         (
             "truncated-advert",
-            vec![plain(0), op(1, 2, 12, 157, 0)],
+            vec![plain(0), op(1, 2, 4, 0, 0), plain(1)],
+            plain(0),
+            plain(0),
+        ),
+        (
+            "extended-advert",
+            vec![plain(0), op(1, 2, 16, 0, 0x41), plain(1)],
             plain(0),
             plain(0),
         ),

@@ -10,8 +10,10 @@
    complete successor. The hardware counter decides, as in the lifecycle
    model: before the advance the old state boots, from the advance on
    recovery rolls forward and reports whether erasure of the old generation
-   or the commit is still owed. No crash point strands the node, and a
-   journal phase that contradicts the counter is refused.
+   or the commit is still owed. The counter alone chooses the state,
+   because counter and journal are separate writes, so no crash point
+   strands the node. A counter that names neither epoch, and a journal that
+   records the old keys as erased under the old counter, are refused.
 4. Adaptive operation lowers the modeled energy proxy without crossing suite,
    threshold, redundancy, fragment or rekey security floors.
 5. Canonical CBOR + CoAP objects reduce wire bytes relative to the JSON gateway

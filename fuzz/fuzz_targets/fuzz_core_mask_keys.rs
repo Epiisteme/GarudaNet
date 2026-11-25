@@ -15,8 +15,9 @@
 //! or extended ones. The host twin takes the batch and the core takes the
 //! same objects one at a time. The host accepts the batch exactly when the
 //! core accepted every object and completed the set; the core, which
-//! streams, may also complete a set around an object it refused. Whatever
-//! the core accepted must be byte-identical to an object a sensor signed.
+//! streams, may also complete a set around an object it refused. Every
+//! peer advertisement the core accepted must be byte-identical to one that
+//! peer signed; a reflected copy of its own must carry its own key.
 //!
 //! *Ciphertexts and confirmations.* When the core has completed its set,
 //! sensor 1 sends it a ciphertext and sensor 3 answers the core's bundle.
@@ -27,8 +28,9 @@
 //! when both steps did, and until then the store exposes no root.
 //!
 //! Throughout, raw bytes from the input are offered to the delivery and
-//! confirmation parsers, which must refuse them and leave the state as it
-//! was.
+//! confirmation parsers, which must refuse them. That a refusal changes
+//! nothing is checked through the steps that follow it, which must still
+//! come out exactly as stated above.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
@@ -62,6 +64,7 @@ struct KemStore {
     table: RootTable<4>,
     staged: StagedRoots<4>,
     key: Option<MlKem512GenerationKey>,
+    attempt: u32,
     pending: BTreeMap<u16, [u8; 32]>,
 }
 
@@ -91,7 +94,12 @@ impl MaskKeyStore for KemStore {
         let key = MlKem512GenerationKey::generate();
         public_key.copy_from_slice(&key.public_key_bytes().map_err(|_| Error::InvalidState)?);
         self.key = Some(key);
+        self.attempt += 1;
         Ok(())
+    }
+
+    fn mask_key_attempt(&self) -> u32 {
+        self.attempt
     }
 
     fn encapsulate_to(
@@ -319,6 +327,7 @@ fuzz_target!(|data: &[u8]| {
         table: RootTable::new(CLUSTER, GENERATION, TWIN).expect("fixture table"),
         staged: StagedRoots::new(),
         key: None,
+        attempt: 0,
         pending: BTreeMap::new(),
     };
     let mut own = [0u8; MASK_KEY_ADVERT_BYTES];

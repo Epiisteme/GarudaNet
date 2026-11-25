@@ -80,7 +80,10 @@ signature service while the bundle is completed is fatal for the
 generation: every later call is refused until `abort`, which destroys the
 staged roots and the generation key. The state machine holds no secret. A
 device that resets mid-establishment finds no committed root, and the next
-`begin` discards what was staged.
+`begin` discards what was staged. A state machine acts only on the attempt
+it began: once another `begin` has run on the same store, the earlier one
+can neither commit nor destroy what is behind it. `finish` also checks that
+the store ends up with a root for every peer and no other.
 
 The state machine is about 3.2 kB at `M = 32`. The bundle buffer dominates:
 the sensor with the lowest identifier needs 26.3 kB for it, the largest
@@ -204,7 +207,9 @@ What this does not show:
   liveness in any case; this adds that the damage outlasts a rekey.
 - A signed roster that fails verification uses up the roster of that epoch
   for the sensor: the link delivers one object of each kind per epoch.
-- The objects of mask-key establishment are signed end to end but are not
+- The objects of mask-key establishment are authenticated end to end
+  (advertisements and bundles by signature, confirmations by a tag under
+  the pairwise root) but are not
   carried on the framed link in this repository; the tests hand them over
   as bytes.
 

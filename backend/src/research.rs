@@ -438,25 +438,38 @@ pub struct Recovered {
 /// `candidate`. `hardware_counter` is the monotonic epoch counter and
 /// `phase` is the last step the journal recorded.
 ///
-/// The counter decides, as in the lifecycle model. While it names the
-/// stable epoch the stable state boots (`Restart`) and the candidate, which
-/// may be torn, is not looked at. Once it names the candidate's epoch the
-/// stable state can never boot again, so recovery rolls forward
-/// (`RestartRekey`): the candidate must be a strict successor with the next
-/// generation and a fresh replay window, and the result says whether
-/// erasure of the old generation is still owed. Failing closed at that
-/// point would keep every safety invariant and strand the node. A journal
-/// phase that contradicts the counter, or a counter that names neither
-/// epoch, is refused.
+/// The counter alone decides which state boots, as in the lifecycle model,
+/// because on a device the counter and the journal are separate writes and
+/// a crash can fall between them.
+///
+/// * While the counter names the stable epoch the stable state boots
+///   (`Restart`). The candidate, which may be torn, is not looked at, and
+///   it does not matter whether the journal still says *slot written* or
+///   already says *counter advanced*.
+/// * Once the counter names the candidate's epoch the stable state can
+///   never boot again, so recovery rolls forward (`RestartRekey`), whatever
+///   the journal says. The candidate must be the next generation at a later
+///   epoch with no rekey pending and, unless the transition was already
+///   committed, a fresh replay window. Failing closed here would keep every
+///   safety invariant and strand the node.
+///
+/// The journal phase says what is still owed after a roll-forward: erasure
+/// of the old generation and the commit, the commit alone, or nothing. Two
+/// inputs are refused: a counter that names neither epoch, and a journal
+/// that records the old generation as erased while the counter still names
+/// the stable epoch, since the keys the stable state needs are then gone.
+///
+/// This is the rule for a boot during or right after a transition. It is
+/// exercised by the `crash_consistency` case and is not wired to the
+/// storage layer's slot selection.
 pub fn recover_interrupted_transition(
     stable: &UnifiedCryptoState,
     candidate: &UnifiedCryptoState,
     hardware_counter: Epoch,
     phase: CrashPhase,
 ) -> Result<Recovered> {
-    let advanced = !matches!(phase, CrashPhase::Prepared | CrashPhase::SlotWritten);
-    if !advanced {
-        if hardware_counter != stable.epoch {
+    if hardware_counter == stable.epoch {
+        if matches!(phase, CrashPhase::KeysErased | CrashPhase::Committed) {
             return Err(Error::InvalidState);
         }
         return Ok(Recovered {
@@ -465,21 +478,23 @@ pub fn recover_interrupted_transition(
         });
     }
     candidate.validate_successor(stable)?;
+    let committed = phase == CrashPhase::Committed;
     if candidate.epoch <= stable.epoch
         || hardware_counter != candidate.epoch
         || candidate.active_generation != stable.active_generation + 1
         || candidate.pending_generation.is_some()
-        || candidate.replay.highest_sequence != 0
-        || candidate.replay.bitmap != 0
+        || (!committed && (candidate.replay.highest_sequence != 0 || candidate.replay.bitmap != 0))
     {
         return Err(Error::Replay);
     }
     Ok(Recovered {
         state: candidate.clone(),
         owed: match phase {
-            CrashPhase::CounterAdvanced => RecoveryStep::EraseOldKeysThenCommit,
+            CrashPhase::Prepared | CrashPhase::SlotWritten | CrashPhase::CounterAdvanced => {
+                RecoveryStep::EraseOldKeysThenCommit
+            }
             CrashPhase::KeysErased => RecoveryStep::Commit,
-            _ => RecoveryStep::Nothing,
+            CrashPhase::Committed => RecoveryStep::Nothing,
         },
     })
 }
@@ -1857,55 +1872,24 @@ fn security_cases() -> Result<Vec<SecurityCase>> {
     };
     let staged = state.begin_rekey()?;
     let committed = staged.commit_rekey(2, [4; 32])?;
-    // The hardware counter decides. While it names the stable epoch the
-    // stable state boots, even beside a torn candidate. Once it names the
-    // candidate's epoch recovery rolls forward and says what is still owed:
-    // erasure of the old generation, the commit, or nothing. No phase
-    // strands the node.
-    let recovered = |counter: Epoch, phase: CrashPhase| {
-        recover_interrupted_transition(&state, &committed, counter, phase)
+    // The hardware counter alone decides which state boots; the journal
+    // phase says what a roll-forward still owes. Counter and journal are
+    // separate writes, so every combination a crash can leave is covered.
+    let recovered = |candidate: &UnifiedCryptoState, counter: Epoch, phase: CrashPhase| {
+        recover_interrupted_transition(&state, candidate, counter, phase)
     };
-    let rolls = |phase: CrashPhase, owed: RecoveryStep| {
-        recovered(2, phase)
+    let boots = |result: Result<Recovered>, expected: &UnifiedCryptoState, owed: RecoveryStep| {
+        result
             == Ok(Recovered {
-                state: committed.clone(),
+                state: expected.clone(),
                 owed,
-            })
-    };
-    let stays = |phase: CrashPhase| {
-        recovered(1, phase)
-            == Ok(Recovered {
-                state: state.clone(),
-                owed: RecoveryStep::Nothing,
             })
     };
     let torn = UnifiedCryptoState {
         epoch: 0,
         ..committed.clone()
     };
-    let no_stranding = stays(CrashPhase::Prepared)
-        && stays(CrashPhase::SlotWritten)
-        && recover_interrupted_transition(&state, &torn, 1, CrashPhase::SlotWritten).is_ok()
-        && rolls(
-            CrashPhase::CounterAdvanced,
-            RecoveryStep::EraseOldKeysThenCommit,
-        )
-        && rolls(CrashPhase::KeysErased, RecoveryStep::Commit)
-        && rolls(CrashPhase::Committed, RecoveryStep::Nothing);
-    // What recovery refuses: a journal phase that contradicts the counter,
-    // a counter that names neither epoch, the roles reversed, and
-    // candidates that are not the next generation at a later epoch with a
-    // fresh replay window.
-    let same_epoch = UnifiedCryptoState {
-        epoch: state.epoch,
-        replay: ReplaySnapshot {
-            epoch: state.epoch,
-            highest_sequence: 0,
-            bitmap: 0,
-        },
-        ..committed.clone()
-    };
-    let stale_window = UnifiedCryptoState {
+    let with_traffic = UnifiedCryptoState {
         replay: ReplaySnapshot {
             epoch: committed.epoch,
             highest_sequence: 4,
@@ -1913,26 +1897,68 @@ fn security_cases() -> Result<Vec<SecurityCase>> {
         },
         ..committed.clone()
     };
+    // The counter still names the old epoch: the old state boots, beside a
+    // torn candidate too, and whether or not the journal ran ahead.
+    let stays = [
+        CrashPhase::Prepared,
+        CrashPhase::SlotWritten,
+        CrashPhase::CounterAdvanced,
+    ]
+    .into_iter()
+    .all(|phase| {
+        boots(
+            recovered(&committed, 1, phase),
+            &state,
+            RecoveryStep::Nothing,
+        ) && boots(recovered(&torn, 1, phase), &state, RecoveryStep::Nothing)
+    });
+    // The counter names the new epoch: recovery rolls forward, also when
+    // the crash fell between the counter write and the journal write.
+    let rolls = [
+        (CrashPhase::Prepared, RecoveryStep::EraseOldKeysThenCommit),
+        (
+            CrashPhase::SlotWritten,
+            RecoveryStep::EraseOldKeysThenCommit,
+        ),
+        (
+            CrashPhase::CounterAdvanced,
+            RecoveryStep::EraseOldKeysThenCommit,
+        ),
+        (CrashPhase::KeysErased, RecoveryStep::Commit),
+        (CrashPhase::Committed, RecoveryStep::Nothing),
+    ]
+    .into_iter()
+    .all(|(phase, owed)| boots(recovered(&committed, 2, phase), &committed, owed))
+        && boots(
+            recovered(&with_traffic, 2, CrashPhase::Committed),
+            &with_traffic,
+            RecoveryStep::Nothing,
+        );
+    // What recovery refuses, each for its reason: old keys recorded as
+    // erased under the old counter; a counter that names neither epoch; the
+    // roles reversed; and candidates that are not the next generation with
+    // no rekey pending and, before the commit, a fresh replay window.
     let skipped_generation = UnifiedCryptoState {
         active_generation: committed.active_generation + 1,
         erased_through_generation: committed.erased_through_generation + 1,
         ..committed.clone()
     };
-    let refused = [
-        recovered(2, CrashPhase::Prepared),
-        recovered(2, CrashPhase::SlotWritten),
-        recovered(1, CrashPhase::CounterAdvanced),
-        recovered(1, CrashPhase::Committed),
-        recovered(3, CrashPhase::CounterAdvanced),
-        recover_interrupted_transition(&committed, &state, 1, CrashPhase::CounterAdvanced),
-        recover_interrupted_transition(&state, &same_epoch, 1, CrashPhase::CounterAdvanced),
-        recover_interrupted_transition(&state, &stale_window, 2, CrashPhase::CounterAdvanced),
-        recover_interrupted_transition(&state, &skipped_generation, 2, CrashPhase::KeysErased),
-        recover_interrupted_transition(&state, &staged, 1, CrashPhase::CounterAdvanced),
-    ]
-    .iter()
-    .all(Result::is_err);
-    let crash_consistency = no_stranding && refused;
+    let rekey_pending = UnifiedCryptoState {
+        pending_generation: Some(committed.active_generation + 1),
+        ..committed.clone()
+    };
+    let refused = recovered(&committed, 1, CrashPhase::KeysErased) == Err(Error::InvalidState)
+        && recovered(&committed, 1, CrashPhase::Committed) == Err(Error::InvalidState)
+        && recovered(&committed, 3, CrashPhase::CounterAdvanced) == Err(Error::Replay)
+        && recover_interrupted_transition(&committed, &state, 1, CrashPhase::CounterAdvanced)
+            == Err(Error::Replay)
+        && recovered(&torn, 2, CrashPhase::CounterAdvanced) == Err(Error::Replay)
+        && recovered(&with_traffic, 2, CrashPhase::CounterAdvanced) == Err(Error::Replay)
+        && recovered(&with_traffic, 2, CrashPhase::KeysErased) == Err(Error::Replay)
+        && recovered(&skipped_generation, 2, CrashPhase::KeysErased) == Err(Error::Replay)
+        && recovered(&rekey_pending, 2, CrashPhase::CounterAdvanced) == Err(Error::Replay)
+        && recovered(&staged, 2, CrashPhase::SlotWritten) == Err(Error::Replay);
+    let crash_consistency = stays && rolls && refused;
     let manifest = VectorManifest::build(&[1, 2, 3, 4], 8)?;
     let vector_consistency = manifest.0.verify(&manifest.1) == Ok(vec![1, 2, 3, 4]);
     let robust = coordinate_trimmed_mean(
@@ -1984,7 +2010,7 @@ fn security_cases() -> Result<Vec<SecurityCase>> {
         (
             "crash_consistency",
             crash_consistency,
-            "the counter decides: old state before the advance, roll forward after; none strands",
+            "the counter alone decides: old state before the advance, roll forward after; none strands",
         ),
         (
             "vector_consistency",

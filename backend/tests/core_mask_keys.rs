@@ -51,6 +51,7 @@ struct KemStore<const M: usize> {
     table: RootTable<M>,
     staged: StagedRoots<M>,
     key: Option<MlKem512GenerationKey>,
+    attempt: u32,
     pending: BTreeMap<u16, [u8; 32]>,
 }
 
@@ -60,6 +61,7 @@ impl<const M: usize> KemStore<M> {
             table: RootTable::new(CLUSTER, GENERATION, node).unwrap(),
             staged: StagedRoots::new(),
             key: None,
+            attempt: 0,
             pending: BTreeMap::new(),
         }
     }
@@ -91,7 +93,12 @@ impl<const M: usize> MaskKeyStore for KemStore<M> {
         let key = MlKem512GenerationKey::generate();
         public_key.copy_from_slice(&key.public_key_bytes().map_err(|_| Error::InvalidState)?);
         self.key = Some(key);
+        self.attempt += 1;
         Ok(())
+    }
+
+    fn mask_key_attempt(&self) -> u32 {
+        self.attempt
     }
 
     fn encapsulate_to(
