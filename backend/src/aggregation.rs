@@ -41,8 +41,8 @@ use crate::{
     error::{Error, Result},
     join::Cursor,
     shamir::{
-        Share, ShareCommitments, commit, reconstruct_verified, share_commitment, split_at,
-        verify_share,
+        ReconstructionPlan, Share, ShareCommitments, commit, reconstruct_verified,
+        share_commitment, split_at,
     },
 };
 
@@ -675,12 +675,50 @@ impl ShareDeal {
         })
     }
 
-    /// Checks a released share against this dealer's commitments.
+    /// Checks a released share against this dealer's commitment for the
+    /// share's abscissa. A deal that names a member outside `1..=64` is
+    /// refused, as [`Self::commitments`] refuses it.
     pub fn verify_released(&self, kind: SecretKind, share: &Share) -> Result<()> {
-        verify_share(
+        if let (Some((first, _)), Some((last, _))) = (
+            self.share_commitments.first_key_value(),
+            self.share_commitments.last_key_value(),
+        ) {
+            share_x(*first)?;
+            share_x(*last)?;
+        }
+        let pair = self
+            .share_commitments
+            .get(&NodeId::from(share.x))
+            .ok_or(Error::InvalidShare)?;
+        let expected = match kind {
+            SecretKind::SelfMask => &pair.self_mask,
+            SecretKind::Recovery => &pair.recovery,
+        };
+        let context = share_context(kind, &self.context, self.dealer);
+        if share_commitment(&context, share)? == *expected {
+            Ok(())
+        } else {
+            Err(Error::InvalidShare)
+        }
+    }
+
+    /// Reconstruction of one of this dealer's secrets from shares that the
+    /// caller has checked with [`Self::verify_released`], with coefficients
+    /// computed once for all dealers whose shares come from the same
+    /// holders. See [`ReconstructionPlan::reconstruct`] for what it checks.
+    pub fn reconstruct_with(
+        &self,
+        kind: SecretKind,
+        plan: &ReconstructionPlan,
+        shares: &[Share],
+    ) -> Result<Seed> {
+        plan.reconstruct(
             &share_context(kind, &self.context, self.dealer),
-            share,
-            &self.commitments(kind)?,
+            shares,
+            match kind {
+                SecretKind::SelfMask => &self.self_mask_commitment,
+                SecretKind::Recovery => &self.recovery_commitment,
+            },
         )
     }
 
@@ -1672,6 +1710,40 @@ mod tests {
             ),
             Err(Error::Integrity)
         );
+    }
+
+    #[test]
+    fn a_released_share_at_an_abscissa_without_a_commitment_is_rejected() {
+        let mut nodes = test_nodes(3, 2, 1);
+        let readings = readings(3);
+        let mut rng = TestEntropy::new(9);
+        let (deals, _) = deal_and_mask(&mut nodes, 3, &readings, &mut rng);
+        let roster = roster(&nodes, 3, &[1, 2, 3], &[1, 2, 3]);
+        let releases = release_all(&mut nodes, &roster);
+        let genuine = releases[1].self_mask_shares[&1].clone();
+        deals[&1]
+            .verify_released(SecretKind::SelfMask, &genuine)
+            .unwrap();
+        for x in [0u8, 4, 65, 255] {
+            let mut moved = genuine.clone();
+            moved.x = x;
+            assert_eq!(
+                deals[&1].verify_released(SecretKind::SelfMask, &moved),
+                Err(Error::InvalidShare),
+                "abscissa {x}"
+            );
+        }
+        // A deal that names a member outside 1..=64 was never validated and
+        // is refused for every share, a genuine one included.
+        for member in [0u16, 65, 300] {
+            let mut deal = deals[&1].clone();
+            let pair = deal.share_commitments[&2];
+            deal.share_commitments.insert(member, pair);
+            assert!(matches!(
+                deal.verify_released(SecretKind::SelfMask, &genuine),
+                Err(Error::InvalidConfig(_))
+            ));
+        }
     }
 
     #[test]

@@ -365,6 +365,6 @@ binds it to what it released, not to the truth.
 | Never both secrets of one dealer | `SecAggNode::release`, `UnmaskRelease::decode`, `Aggregator::accept_release` | `release_never_contains_both_secrets_of_one_participant`, `release_for_the_wrong_roster_or_secret_is_refused` | `NeverBoth` |
 | Epoch-scoped pairwise seeds | `pair_mask_seed` | `returning_dropout_is_not_exposed_by_earlier_recovery` | abstracted |
 | Authenticated pairwise roots | `MaskKeySetup` | `relay_cannot_substitute_an_advertised_key`, `relay_cannot_substitute_a_ciphertext`, `inconsistent_advert_views_are_detected` | abstracted |
-| Verified shares | `ShareDeal::verify_released`, `shamir::reconstruct_verified` | `forged_share_is_rejected_attributed_and_survivable`, `inconsistent_dealing_is_rejected` | abstracted |
+| Verified shares | `ShareDeal::verify_released` on arrival, `shamir::ReconstructionPlan` at finalization (`shamir::reconstruct_verified` makes all four checks in one call) | `forged_share_is_rejected_attributed_and_survivable`, `an_inconsistent_dealing_fails_the_epoch_at_finalization`, `inconsistent_dealing_is_rejected` | abstracted |
 
 Reproduce the model results with `scripts/run-secagg-model.sh`.

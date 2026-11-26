@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use zeroize::Zeroize;
 
 pub use crate::aggregation::SurvivorRoster;
@@ -10,7 +10,7 @@ use crate::{
         member_bitmap, unmask, validate_threshold,
     },
     error::{Error, Result},
-    shamir::Share,
+    shamir::{ReconstructionPlan, Share},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -607,7 +607,21 @@ impl Aggregator {
             .collect()
     }
 
-    fn reconstruct(&self, kind: SecretKind, dealer: NodeId) -> Result<Seed> {
+    /// Reconstructs one secret of one dealer from the released shares.
+    ///
+    /// Every share in `self.releases` was checked against its dealer's
+    /// commitment by [`Self::accept_release`], which stores a release only
+    /// if all of its shares pass, so that check is not repeated here. The
+    /// shares of every dealer come from the same holders unless a holder
+    /// could not open some dealer's share pair, so the interpolation
+    /// coefficients are computed once per set of holders and kept in
+    /// `plans` for this finalization.
+    fn reconstruct(
+        &self,
+        kind: SecretKind,
+        dealer: NodeId,
+        plans: &mut BTreeMap<Vec<u8>, ReconstructionPlan>,
+    ) -> Result<Seed> {
         let shares = self.released_shares(kind, dealer);
         if shares.len() < self.threshold {
             return Err(Error::Threshold {
@@ -615,25 +629,35 @@ impl Aggregator {
                 required: self.threshold,
             });
         }
+        let threshold = u8::try_from(self.threshold).map_err(|_| Error::InvalidShare)?;
+        let xs: Vec<u8> = shares.iter().map(|share| share.x).collect();
+        let plan = match plans.entry(xs) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let plan = ReconstructionPlan::new(entry.key(), threshold)?;
+                entry.insert(plan)
+            }
+        };
         self.deals
             .get(&dealer)
             .ok_or(Error::RosterMismatch)?
-            .reconstruct(kind, &shares)
+            .reconstruct_with(kind, plan, &shares)
     }
 
     fn recover_and_unmask(&self) -> Result<Reading> {
         let roster = self.roster()?;
         let mut self_seeds = BTreeMap::new();
         let mut pair_seeds = BTreeMap::new();
+        let mut plans = BTreeMap::new();
         let result = (|| {
             for survivor in &roster.survivors {
                 self_seeds.insert(
                     *survivor,
-                    self.reconstruct(SecretKind::SelfMask, *survivor)?,
+                    self.reconstruct(SecretKind::SelfMask, *survivor, &mut plans)?,
                 );
             }
             for dropout in roster.dropouts() {
-                let mut recovery = self.reconstruct(SecretKind::Recovery, dropout)?;
+                let mut recovery = self.reconstruct(SecretKind::Recovery, dropout, &mut plans)?;
                 let deal = self.deals.get(&dropout).ok_or(Error::RosterMismatch)?;
                 for survivor in &roster.survivors {
                     let seed = deal.recovered_pair_seed(&recovery, *survivor);
@@ -1098,6 +1122,118 @@ mod tests {
         run.aggregator.relay_echoes(1, &echoes).unwrap();
         assert_eq!(run.aggregator.echoes_for(2).len(), 1);
         assert!(run.aggregator.echoes_for(4).is_empty());
+    }
+
+    /// The commitment a dealer would publish for `share`, rebuilt the way
+    /// `ShareDeal` builds it, so that a test can stand in for a dealer that
+    /// commits to a share which is not on its polynomial.
+    fn commitment_of(deal: &ShareDeal, kind: SecretKind, share: &Share) -> Digest {
+        let mut context = [0u8; 13];
+        context[0] = kind as u8;
+        context[1..11].copy_from_slice(&deal.context.encode());
+        context[11..].copy_from_slice(&deal.dealer.to_le_bytes());
+        crate::shamir::share_commitment(&context, share).unwrap()
+    }
+
+    /// Finalization does not check a released share against its commitment
+    /// a second time. It still refuses a dealing whose committed shares do
+    /// not lie on one polynomial, wherever the odd share falls.
+    #[test]
+    fn an_inconsistent_dealing_fails_the_epoch_at_finalization() {
+        // Holders are taken in ascending order: with a threshold of four,
+        // holders 1 to 4 are the interpolation basis and every later holder
+        // is surplus. `releases_used` of four leaves no surplus share, so
+        // that the commitment to the secret is the only check left.
+        for (odd_holder, releases_used) in [(2u16, 6usize), (5, 6), (2, 4)] {
+            for (kind, lost) in [
+                (SecretKind::SelfMask, vec![]),
+                (SecretKind::Recovery, vec![6u16]),
+            ] {
+                let dealer = if kind == SecretKind::SelfMask { 1 } else { 6 };
+                let mut run = run_to_roster(6, 4, &lost);
+                let mut releases = releases(&mut run);
+                // The dealer committed to a share for `odd_holder` that is
+                // not on the polynomial of the others, and that holder
+                // releases it faithfully.
+                let release = &mut releases[usize::from(odd_holder) - 1];
+                let share = match kind {
+                    SecretKind::SelfMask => release.self_mask_shares.get_mut(&dealer),
+                    SecretKind::Recovery => release.recovery_shares.get_mut(&dealer),
+                }
+                .unwrap();
+                share.value[3] ^= 0x10;
+                let share = share.clone();
+                let deal = run.aggregator.deals.get_mut(&dealer).unwrap();
+                let commitment = commitment_of(deal, kind, &share);
+                let pair = deal.share_commitments.get_mut(&odd_holder).unwrap();
+                match kind {
+                    SecretKind::SelfMask => pair.self_mask = commitment,
+                    SecretKind::Recovery => pair.recovery = commitment,
+                }
+                // Every release passes the check against the commitments.
+                for release in releases.into_iter().take(releases_used) {
+                    run.aggregator.accept_release(release).unwrap();
+                }
+                assert!(run.aggregator.share_faults().is_empty());
+                assert_eq!(
+                    run.aggregator.finalize(&TestSigner).unwrap_err(),
+                    Error::InvalidShare,
+                    "holder {odd_holder}, {releases_used} releases, {kind:?}"
+                );
+                assert_eq!(run.aggregator.state, AggregatorState::Failed);
+            }
+        }
+    }
+
+    /// A holder that could not open one dealer's share pair releases
+    /// without it. That dealer's secret is then reconstructed from another
+    /// set of holders than the rest, with its own coefficients, and the
+    /// aggregate is exact.
+    #[test]
+    fn dealers_with_different_holder_sets_reconstruct_exactly() {
+        let mut run = run_to_roster(6, 4, &[6]);
+        let mut releases = releases(&mut run);
+        // Holder 2 has no share of survivor 4's self-mask seed and holder 1
+        // none of the dropout's recovery seed. Those two secrets are each
+        // reconstructed from exactly four holders, and not the same four;
+        // every other secret from all five.
+        releases[1].self_mask_shares.remove(&4).unwrap();
+        releases[0].recovery_shares.remove(&6).unwrap();
+        for release in releases {
+            run.aggregator.accept_release(release).unwrap();
+        }
+        let (attestation, _) = run.aggregator.finalize(&TestSigner).unwrap();
+        assert_eq!(attestation.aggregate, vec![10 + 20 + 30 + 40 + 50]);
+    }
+
+    /// Reconstruction with shared coefficients gives the aggregate that
+    /// per-secret verified reconstruction gives, at the normative profile,
+    /// with every sensor present and with the most dropouts allowed.
+    #[test]
+    fn the_normative_profile_reconstructs_exactly_with_surplus_and_without() {
+        for lost in [vec![], (23..=32).collect::<Vec<NodeId>>()] {
+            let mut run = run_to_roster(32, 22, &lost);
+            let releases = releases(&mut run);
+            let expected: u32 = (1..=32u32)
+                .filter(|id| !lost.contains(&(*id as NodeId)))
+                .map(|id| id * 10)
+                .sum();
+            // The same secrets, reconstructed one by one with every check.
+            for dealer in &run.roster.survivors {
+                let shares: Vec<Share> = releases
+                    .iter()
+                    .map(|release| release.self_mask_shares[dealer].clone())
+                    .collect();
+                run.aggregator.deals[dealer]
+                    .reconstruct(SecretKind::SelfMask, &shares)
+                    .unwrap();
+            }
+            for release in releases {
+                run.aggregator.accept_release(release).unwrap();
+            }
+            let (attestation, _) = run.aggregator.finalize(&TestSigner).unwrap();
+            assert_eq!(attestation.aggregate, vec![expected]);
+        }
     }
 
     #[test]
