@@ -1,0 +1,45 @@
+[package]
+name = "garudanet-baseline"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+publish = false
+description = "Classical comparison baseline for GarudaNet measurements. Not part of the protocol."
+
+# This crate is a measurement harness. It is its own workspace, with its own
+# lock file, so that the classical primitives it needs never enter the
+# dependency tree of the GarudaNet workspace.
+[workspace]
+
+[dependencies]
+garudanet = { path = "../backend" }
+# Both classical crates are built with their precomputed tables (the "fast"
+# configuration their authors recommend) and with batch verification, so the
+# baseline is not handicapped.
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "precomputed-tables", "zeroize"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["fast", "batch", "zeroize"] }
+serde_json = "1"
+zeroize = "1.8"
+
+# The release profile of the GarudaNet workspace, so GarudaNet is measured as
+# it ships.
+[profile.release]
+lto = true
+codegen-units = 1
+overflow-checks = true
+panic = "abort"
+strip = true
+
+# GarudaNet ships with arithmetic overflow checks on. They slow the classical
+# curve arithmetic by about a third and GarudaNet's own epoch hardly at all,
+# so leaving them on would handicap the baseline. The classical crates are
+# therefore built without them, as their authors ship them.
+[profile.release.package.curve25519-dalek]
+overflow-checks = false
+[profile.release.package.x25519-dalek]
+overflow-checks = false
+[profile.release.package.ed25519-dalek]
+overflow-checks = false
+[profile.release.package.sha2]
+overflow-checks = false

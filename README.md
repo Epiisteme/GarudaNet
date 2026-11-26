@@ -14,6 +14,7 @@ aggregation, an Axum/Tokio gateway, and an interactive operations console.
 | `security/` | Threat model, provenance, hardware-root-of-trust and review evidence |
 | `embedded/` | Zephyr/RIOT integration contracts and measurement guidance |
 | `fuzz/` | Structure-aware cargo-fuzz targets wired to `backend/` and the embedded core |
+| `baseline/` | Classical comparison baseline (X25519, Ed25519, the protocol of Bonawitz et al.) for measurement only; its own workspace, not part of the protocol |
 
 ## Implemented design surface
 
@@ -142,6 +143,21 @@ credentials, ephemeral ML-KEM, transcript signatures, Ascon key confirmation,
 downgrade/revocation checks, and make-before-break rekeying. Standard revisions,
 dependency versions, pending-errata policy, test-vector provenance, and
 production-binding parameters are recorded in `security/crypto-provenance.toml`.
+
+### Classical baseline
+
+`baseline/` measures GarudaNet against the classical constructions it
+replaces, in one process: the join and pairwise key establishment with X25519
+and Ed25519, and the secure aggregation protocol of Bonawitz et al. as
+published. GarudaNet has no classical suite and no fallback; the crate is a
+separate workspace so that no classical primitive enters the dependency tree
+of `backend/` or `crates/garudanet-core`. See `baseline/README.md` for what
+is compared, the choices made in the baseline's favour and what the
+comparison leaves out.
+
+```sh
+cd baseline && cargo test && cargo run --release --bin garudanet-baseline > run.json
+```
 
 ### Two-node WSN secure transaction
 
