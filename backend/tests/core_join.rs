@@ -22,18 +22,22 @@ use garudanet::{
         DeviceCertificate, DeviceRole, JoinParameters, JoinRequest, JoinResponse,
         derive_session_keys,
     },
+    merkle::{KeyCommitment, MerkleAnchor, MerkleAnchors, SignedAnchor, issue_merkle_certificates},
     pqc::{
         MlDsa44Identity, MlDsa44Verifier, MlDsa65Identity, MlDsa65Verifier, MlKem512Decapsulator,
     },
-    pqc_join::{GatewayPendingJoin, gateway_accept_request, issue_ml_dsa_certificate},
+    pqc_join::{
+        GatewayPendingJoin, gateway_accept_request, issue_ml_dsa_certificate, unissued_certificate,
+    },
     protocol::{AttestationSigner, AttestationVerifier},
 };
 use garudanet_core::{
-    Digest, Error, FRAGMENT_BYTES, FrameHeader, JOIN_ROSTER_ACK_BYTES, JoinObjectBuffer,
-    JoinSignatures, JoinState, JoinTrust, KeyHandle, LinkKeyHandles, MAX_JOIN_CONFIRMATION_BYTES,
-    MAX_JOIN_FRAGMENTS, MAX_JOIN_REQUEST_BYTES, MAX_JOIN_RESPONSE_BYTES,
-    ML_DSA_44_PUBLIC_KEY_BYTES, ML_DSA_65_PUBLIC_KEY_BYTES, ML_KEM_512_CIPHERTEXT_BYTES,
-    ML_KEM_512_PUBLIC_KEY_BYTES, ProtectedKemStore, ProtectedKeyStore, Result, SensorJoin,
+    Authority, CertificateView, Digest, Error, FRAGMENT_BYTES, FrameHeader, JOIN_ROSTER_ACK_BYTES,
+    JoinObjectBuffer, JoinSignatures, JoinState, JoinTrust, KEY_COMMITMENT_BYTES, KeyHandle,
+    LinkKeyHandles, MAX_JOIN_CONFIRMATION_BYTES, MAX_JOIN_FRAGMENTS, MAX_JOIN_REQUEST_BYTES,
+    MAX_JOIN_RESPONSE_BYTES, ML_DSA_44_PUBLIC_KEY_BYTES, ML_DSA_65_PUBLIC_KEY_BYTES,
+    ML_KEM_512_CIPHERTEXT_BYTES, ML_KEM_512_PUBLIC_KEY_BYTES, ProtectedKemStore, ProtectedKeyStore,
+    ROLE_GATEWAY, ROLE_SENSOR, Result, SensorJoin,
 };
 
 const SENSOR_ID: u16 = 7;
@@ -241,7 +245,7 @@ fn exchange_request(
 ) -> (GatewayPendingJoin, Vec<u8>) {
     let mut request = [0u8; MAX_JOIN_REQUEST_BYTES];
     let len = join.write_request(&mut request).unwrap();
-    assert_eq!(len, MAX_JOIN_REQUEST_BYTES);
+    assert_eq!(len, MAX_JOIN_REQUEST_BYTES - KEY_COMMITMENT_BYTES);
     // The host decodes the core's M1 without loss.
     let decoded = JoinRequest::decode(&request[..len]).unwrap();
     assert_eq!(decoded.certificate.device_id, SENSOR_ID);
@@ -302,7 +306,7 @@ fn core_sensor_completes_a_join_with_the_host_gateway() {
             &JoinTrust {
                 epoch: EPOCH,
                 revoked: &[],
-                authority_key: &f.authority_key,
+                authority: Authority::MlDsa(&f.authority_key),
             },
             &mut confirmation,
         )
@@ -379,7 +383,7 @@ fn expect_rejection(
     let trust = JoinTrust {
         epoch,
         revoked,
-        authority_key: &authority_key,
+        authority: Authority::MlDsa(&authority_key),
     };
     assert_eq!(
         join.handle_response(
@@ -556,7 +560,7 @@ fn forged_roster_ack_is_rejected_and_link_keys_are_erased() {
             &JoinTrust {
                 epoch: EPOCH,
                 revoked: &[],
-                authority_key: &authority_key,
+                authority: Authority::MlDsa(&authority_key),
             },
             &mut confirmation,
         )
@@ -585,7 +589,7 @@ fn gateway_rejects_a_confirmation_the_core_did_not_produce() {
             &JoinTrust {
                 epoch: EPOCH,
                 revoked: &[],
-                authority_key: &authority_key,
+                authority: Authority::MlDsa(&authority_key),
             },
             &mut confirmation,
         )
@@ -629,4 +633,469 @@ fn only_a_sensor_certificate_can_start_a_join() {
         Err(Error::Authentication)
     ));
     assert!(store.ephemeral.is_empty());
+}
+
+/// A batch certified under one Merkle anchor: the gateway, the sensor under
+/// test with a commitment to its generation keys, and other devices.
+struct MerkleFixture {
+    anchor: MerkleAnchor,
+    gateway: MlDsa65Identity,
+    gateway_certificate: DeviceCertificate,
+    sensor_certificate: Vec<u8>,
+    signatures: HostSignatures,
+    store: HostStore,
+}
+
+const ANCHOR_HEIGHT: u8 = 10;
+
+fn merkle_fixture() -> MerkleFixture {
+    let gateway = MlDsa65Identity::generate();
+    let sensor = MlDsa44Identity::generate();
+    let commitment = KeyCommitment {
+        first_generation: 1,
+        height: 8,
+        root: [0x3c; 32],
+    };
+    let mut batch = vec![
+        unissued_certificate(GATEWAY_ID, DeviceRole::Gateway, 0, 10_000, &gateway, None),
+        unissued_certificate(
+            1,
+            DeviceRole::Sensor,
+            0,
+            10_000,
+            &MlDsa44Identity::generate(),
+            None,
+        ),
+        unissued_certificate(
+            SENSOR_ID,
+            DeviceRole::Sensor,
+            0,
+            10_000,
+            &sensor,
+            Some(commitment),
+        ),
+    ];
+    let anchor = issue_merkle_certificates(ANCHOR_HEIGHT, &mut batch).unwrap();
+    MerkleFixture {
+        anchor,
+        gateway,
+        gateway_certificate: batch[0].clone(),
+        sensor_certificate: batch[2].encode().unwrap(),
+        signatures: HostSignatures { identity: sensor },
+        store: HostStore::default(),
+    }
+}
+
+fn core_anchor(anchor: &MerkleAnchor) -> garudanet_core::MerkleAnchor {
+    garudanet_core::MerkleAnchor::parse(&anchor.encode()).unwrap()
+}
+
+/// Runs M1 to M3 between the core sensor and the host gateway, both judging
+/// certificates by `host_anchor` and `core_authority`.
+fn merkle_join(
+    f: &mut MerkleFixture,
+    core_authority: Authority<'_>,
+) -> Result<(usize, usize, usize, Digest, Digest)> {
+    let certificate = f.sensor_certificate.clone();
+    let mut join = SensorJoin::begin(&mut f.store, &certificate, SUITE, [0x5a; 32]).unwrap();
+    let mut request = [0u8; MAX_JOIN_REQUEST_BYTES];
+    let request_len = join.write_request(&mut request).unwrap();
+    let decoded = JoinRequest::decode(&request[..request_len]).unwrap();
+    assert_eq!(decoded.encode().unwrap(), &request[..request_len]);
+    let (pending, response) = gateway_accept_request(
+        &request[..request_len],
+        EPOCH,
+        &BTreeSet::new(),
+        &f.anchor,
+        &f.gateway_certificate,
+        &f.gateway,
+        parameters(),
+    )
+    .unwrap();
+    let mut buffer = Box::new(JoinObjectBuffer::new());
+    let reassembled = reassemble(&mut buffer, &response);
+    let mut confirmation = [0u8; MAX_JOIN_CONFIRMATION_BYTES];
+    let confirmation_len = join.handle_response(
+        &mut f.store,
+        &mut f.signatures,
+        reassembled,
+        &JoinTrust {
+            epoch: EPOCH,
+            revoked: &[],
+            authority: core_authority,
+        },
+        &mut confirmation,
+    )?;
+    let (established, roster_ack) = pending
+        .handle_confirmation(&confirmation[..confirmation_len])
+        .unwrap();
+    let links = join.handle_roster_ack(&mut f.store, &roster_ack).unwrap();
+    assert_eq!(join.state(), JoinState::Established);
+    assert_eq!(f.store.keys[&links.uplink], established.keys.uplink);
+    assert_eq!(f.store.keys[&links.downlink], established.keys.downlink);
+    Ok((
+        request_len,
+        response.len(),
+        confirmation_len,
+        *join.transcript(),
+        established.evidence.transcript,
+    ))
+}
+
+/// The join under a Merkle anchor: both certificates carry an inclusion
+/// proof where they carried an ML-DSA-65 signature, the sensor's also
+/// carries a key commitment, and the core and the host hash the same
+/// transcript.
+#[test]
+fn core_sensor_joins_the_host_gateway_under_a_merkle_anchor() {
+    let mut f = merkle_fixture();
+    let anchor = core_anchor(&f.anchor);
+    let (request, response, confirmation, core_transcript, host_transcript) =
+        merkle_join(&mut f, Authority::Merkle(&[anchor])).unwrap();
+    assert_eq!(core_transcript, host_transcript);
+    let proof = 2 + usize::from(ANCHOR_HEIGHT) * 32;
+    assert_eq!(proof, 322);
+    // M1 and M2 each lose a 3,309-byte signature and gain a 322-byte proof;
+    // M1 also gains the 37-byte commitment. M3 is unchanged.
+    assert_eq!(request, 5_475 - 3_309 + proof + KEY_COMMITMENT_BYTES);
+    assert_eq!(response, 9_374 - 3_309 + proof);
+    assert_eq!(confirmation, MAX_JOIN_CONFIRMATION_BYTES);
+    assert_eq!((request, response), (2_525, 6_387));
+}
+
+#[test]
+fn the_core_refuses_a_gateway_certificate_its_anchor_does_not_cover() {
+    // The anchor of another batch.
+    let mut f = merkle_fixture();
+    let other = merkle_fixture();
+    assert_ne!(other.anchor.root, f.anchor.root);
+    assert_eq!(
+        merkle_join(&mut f, Authority::Merkle(&[core_anchor(&other.anchor)])).err(),
+        Some(Error::Authentication)
+    );
+    // The right root at another height.
+    let mut f = merkle_fixture();
+    let mut taller = core_anchor(&f.anchor);
+    taller.height += 1;
+    assert_eq!(
+        merkle_join(&mut f, Authority::Merkle(&[taller])).err(),
+        Some(Error::Authentication)
+    );
+    // A device provisioned with the authority's key accepts no proof.
+    let mut f = merkle_fixture();
+    let key = MlDsa65Identity::generate().public_key_bytes();
+    assert_eq!(
+        merkle_join(&mut f, Authority::MlDsa(&key)).err(),
+        Some(Error::Authentication)
+    );
+    // And a device provisioned with an anchor accepts no signature.
+    let mut signed = fixture();
+    let certificate = signed.sensor_certificate.clone();
+    let mut join = SensorJoin::begin(&mut signed.store, &certificate, SUITE, [1; 32]).unwrap();
+    let (_, response) = exchange_request(&signed, &join, &BTreeSet::new());
+    let mut confirmation = [0u8; MAX_JOIN_CONFIRMATION_BYTES];
+    assert_eq!(
+        join.handle_response(
+            &mut signed.store,
+            &mut signed.signatures,
+            &response,
+            &JoinTrust {
+                epoch: EPOCH,
+                revoked: &[],
+                authority: Authority::Merkle(&[core_anchor(&f.anchor)]),
+            },
+            &mut confirmation,
+        ),
+        Err(Error::Authentication)
+    );
+}
+
+/// The anchor of a later batch reaches a device under one ML-DSA-65
+/// signature of the authority. The core and the host accept the same
+/// announcement and refuse the same changes to it.
+#[test]
+fn the_core_accepts_a_signed_anchor_as_the_host_does() {
+    let authority = MlDsa65Identity::generate();
+    let authority_key = authority.public_key_bytes();
+    let mut f = merkle_fixture();
+    let signed = SignedAnchor::sign(3, f.anchor, &authority);
+    assert_eq!(signed.verify(&authority.verifier()).unwrap(), f.anchor);
+    let wire = signed.encode().unwrap();
+    assert_eq!(wire.len(), 4 + 33 + 2 + 3_309);
+    let (batch, anchor) =
+        garudanet_core::verify_signed_anchor(&authority_key, &wire, &mut f.signatures).unwrap();
+    assert_eq!(batch, 3);
+    assert_eq!(anchor, core_anchor(&f.anchor));
+    // The anchor it yields is one the join accepts.
+    merkle_join(&mut f, Authority::Merkle(&[anchor])).unwrap();
+    // A device that holds no anchor accepts nothing.
+    let mut f = merkle_fixture();
+    assert_eq!(
+        merkle_join(&mut f, Authority::Merkle(&[])).err(),
+        Some(Error::Authentication)
+    );
+    // Batch number, height, root, both bytes of the declared signature
+    // length, and the signature.
+    for at in [0usize, 4, 5, 36, 37, 38, 39, wire.len() - 1] {
+        let mut changed = wire.clone();
+        changed[at] ^= 1;
+        assert!(
+            garudanet_core::verify_signed_anchor(&authority_key, &changed, &mut f.signatures)
+                .is_err(),
+            "byte {at}"
+        );
+        assert!(
+            SignedAnchor::decode(&changed)
+                .and_then(|signed| signed.verify(&authority.verifier()))
+                .is_err(),
+            "byte {at}"
+        );
+    }
+    let other = MlDsa65Identity::generate().public_key_bytes();
+    assert_eq!(
+        garudanet_core::verify_signed_anchor(&other, &wire, &mut f.signatures).err(),
+        Some(Error::Authentication)
+    );
+    assert_eq!(
+        garudanet_core::verify_signed_anchor(&authority_key, &wire[..38], &mut f.signatures).err(),
+        Some(Error::Malformed)
+    );
+    let mut longer = wire.clone();
+    longer.push(0);
+    assert_eq!(
+        garudanet_core::verify_signed_anchor(&authority_key, &longer, &mut f.signatures).err(),
+        Some(Error::Malformed)
+    );
+    assert!(SignedAnchor::decode(&longer).is_err());
+    // An anchor of an impossible height is refused although the authority
+    // signed it.
+    for height in [0u8, 17] {
+        let void = MerkleAnchor {
+            height,
+            root: f.anchor.root,
+        };
+        let signed = SignedAnchor::sign(4, void, &authority);
+        assert_eq!(
+            garudanet_core::verify_signed_anchor(
+                &authority_key,
+                &signed.encode().unwrap(),
+                &mut f.signatures
+            )
+            .err(),
+            Some(Error::Malformed)
+        );
+        assert!(signed.verify(&authority.verifier()).is_err());
+    }
+}
+
+/// Host and core verdicts on one encoded sensor certificate.
+fn verdicts(
+    wire: &[u8],
+    host_authority: &impl AttestationVerifier,
+    core_authority: &Authority<'_>,
+    signatures: &mut HostSignatures,
+) -> (bool, bool) {
+    let host = DeviceCertificate::decode(wire)
+        .and_then(|certificate| {
+            certificate.verify(DeviceRole::Sensor, EPOCH, &BTreeSet::new(), host_authority)
+        })
+        .is_ok();
+    let core = CertificateView::parse(wire)
+        .and_then(|view| view.verify(ROLE_SENSOR, EPOCH, &[], core_authority, signatures))
+        .is_ok();
+    (host, core)
+}
+
+/// A sensor certificate that carries a key commitment is judged alike by
+/// the core and the host, under an anchor and under the authority's key:
+/// every byte of it is certified, the commitment cannot be removed, added
+/// or moved to another role, and nothing may follow it.
+#[test]
+fn the_core_judges_a_committed_certificate_as_the_host_does() {
+    let mut f = merkle_fixture();
+    let anchors = [core_anchor(&f.anchor)];
+    let anchor = Authority::Merkle(&anchors);
+    let wire = f.sensor_certificate.clone();
+    let commitment_at = wire.len() - KEY_COMMITMENT_BYTES;
+    assert_eq!(
+        verdicts(&wire, &f.anchor, &anchor, &mut f.signatures),
+        (true, true)
+    );
+    for at in 0..wire.len() {
+        let mut changed = wire.clone();
+        changed[at] ^= 0x04;
+        assert_eq!(
+            verdicts(&changed, &f.anchor, &anchor, &mut f.signatures),
+            (false, false),
+            "byte {at}"
+        );
+    }
+    let mut longer = wire.clone();
+    longer.push(0);
+    let mut as_gateway = wire.clone();
+    as_gateway[2] = ROLE_GATEWAY;
+    for changed in [
+        // Nothing follows the commitment, and none of it may be missing.
+        longer,
+        wire[..wire.len() - 1].to_vec(),
+        // The commitment removed.
+        wire[..commitment_at].to_vec(),
+        // The same certificate presented for another role.
+        as_gateway.clone(),
+    ] {
+        assert_eq!(
+            verdicts(&changed, &f.anchor, &anchor, &mut f.signatures),
+            (false, false)
+        );
+    }
+    // The role is refused where the certificate is parsed, whatever the
+    // authority certified.
+    assert_eq!(
+        CertificateView::parse(&as_gateway).err(),
+        Some(Error::Malformed)
+    );
+    assert!(DeviceCertificate::decode(&as_gateway).is_err());
+    assert_eq!(
+        CertificateView::parse(&wire).unwrap().key_commitment,
+        Some(garudanet_core::KeyCommitment::parse(&wire[commitment_at..]).unwrap())
+    );
+
+    // The same under the authority's ML-DSA-65 key, and a commitment added
+    // to a certificate that was certified without one.
+    let authority = MlDsa65Identity::generate();
+    let authority_key = authority.public_key_bytes();
+    let key = Authority::MlDsa(&authority_key);
+    let sensor = MlDsa44Identity::generate();
+    let commitment = KeyCommitment {
+        first_generation: 1,
+        height: 8,
+        root: [0x3c; 32],
+    };
+    let mut with = unissued_certificate(
+        SENSOR_ID,
+        DeviceRole::Sensor,
+        0,
+        10_000,
+        &sensor,
+        Some(commitment),
+    );
+    with.issue(&authority);
+    let mut without = unissued_certificate(SENSOR_ID, DeviceRole::Sensor, 0, 10_000, &sensor, None);
+    without.issue(&authority);
+    let host_key = authority.verifier();
+    let with = with.encode().unwrap();
+    let without = without.encode().unwrap();
+    assert_eq!(
+        verdicts(&with, &host_key, &key, &mut f.signatures),
+        (true, true)
+    );
+    assert_eq!(
+        verdicts(&without, &host_key, &key, &mut f.signatures),
+        (true, true)
+    );
+    for at in with.len() - KEY_COMMITMENT_BYTES..with.len() {
+        let mut changed = with.clone();
+        changed[at] ^= 1;
+        assert_eq!(
+            verdicts(&changed, &host_key, &key, &mut f.signatures),
+            (false, false),
+            "byte {at}"
+        );
+    }
+    let mut added = without.clone();
+    added.extend_from_slice(&commitment.encode());
+    assert_eq!(
+        verdicts(&added, &host_key, &key, &mut f.signatures),
+        (false, false)
+    );
+    assert_eq!(
+        verdicts(
+            &with[..with.len() - KEY_COMMITMENT_BYTES],
+            &host_key,
+            &key,
+            &mut f.signatures
+        ),
+        (false, false)
+    );
+    // Each kind of authority refuses the other's evidence.
+    assert_eq!(
+        verdicts(&with, &f.anchor, &anchor, &mut f.signatures),
+        (false, false)
+    );
+    assert_eq!(
+        verdicts(&wire, &host_key, &key, &mut f.signatures),
+        (false, false)
+    );
+}
+
+/// A network certified in two batches. The gateway is of the first and the
+/// sensor of a later one, whose anchor reached the devices under the
+/// authority's signature. A device that holds both anchors completes the
+/// join, core and host on one transcript; one that holds only the first
+/// refuses the sensor, and one that holds only the second the gateway.
+#[test]
+fn a_sensor_of_a_later_batch_joins_under_a_signed_anchor() {
+    let authority = MlDsa65Identity::generate();
+    let authority_key = authority.public_key_bytes();
+    let first = merkle_fixture();
+    let mut second = merkle_fixture();
+    // The gateway keeps its certificate of the first batch.
+    second.gateway = first.gateway;
+    second.gateway_certificate = first.gateway_certificate.clone();
+    let announced = SignedAnchor::sign(2, second.anchor, &authority)
+        .encode()
+        .unwrap();
+    let (batch, later) =
+        garudanet_core::verify_signed_anchor(&authority_key, &announced, &mut second.signatures)
+            .unwrap();
+    assert_eq!(batch, 2);
+    let both = [core_anchor(&first.anchor), later];
+    let host_both = MerkleAnchors(vec![first.anchor, second.anchor]);
+
+    let certificate = second.sensor_certificate.clone();
+    let run = |f: &mut MerkleFixture,
+               host: &MerkleAnchors,
+               core: &[garudanet_core::MerkleAnchor]| {
+        let mut join = SensorJoin::begin(&mut f.store, &certificate, SUITE, [0x5a; 32]).unwrap();
+        let mut request = [0u8; MAX_JOIN_REQUEST_BYTES];
+        let len = join.write_request(&mut request).unwrap();
+        let (pending, response) = gateway_accept_request(
+            &request[..len],
+            EPOCH,
+            &BTreeSet::new(),
+            host,
+            &f.gateway_certificate,
+            &f.gateway,
+            parameters(),
+        )
+        .map_err(|_| Error::Authentication)?;
+        let mut confirmation = [0u8; MAX_JOIN_CONFIRMATION_BYTES];
+        let confirmation_len = join.handle_response(
+            &mut f.store,
+            &mut f.signatures,
+            &response,
+            &JoinTrust {
+                epoch: EPOCH,
+                revoked: &[],
+                authority: Authority::Merkle(core),
+            },
+            &mut confirmation,
+        )?;
+        let (established, _) = pending
+            .handle_confirmation(&confirmation[..confirmation_len])
+            .unwrap();
+        assert_eq!(join.transcript(), &established.evidence.transcript);
+        Ok::<(), Error>(())
+    };
+    run(&mut second, &host_both, &both).unwrap();
+    // The gateway holds only the first anchor: it refuses the sensor.
+    assert_eq!(
+        run(&mut second, &MerkleAnchors(vec![first.anchor]), &both),
+        Err(Error::Authentication)
+    );
+    // The sensor holds only the later anchor: it refuses the gateway.
+    assert_eq!(
+        run(&mut second, &host_both, &both[1..]),
+        Err(Error::Authentication)
+    );
 }

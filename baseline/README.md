@@ -82,7 +82,26 @@ repetition by repetition: the primitives, the join (with fresh identities in
 every repetition, because the running time of ML-DSA signing depends on the
 key), key establishment at 8, 16 and 32 sensors, and an aggregation epoch at
 8, 16 and 32 sensors with every sensor present and with as many dropouts as
-the threshold allows. It writes
+the threshold allows.
+
+It measures GarudaNet's join and key establishment twice: with the
+authority's ML-DSA-65 signatures and signed generation keys, and with
+certificates certified in a Merkle batch of 1,024 and generation keys
+committed for 256 generations (`security/merkle-certificates.md`). In the
+second form the batch is filled with other certificates so that a proof is as
+long as in a deployment of that size, every repetition of key establishment
+is the next generation, because a finished one has destroyed its key, and
+the trees, chains and certificates are built outside the timers. It also
+times what a device spends checking the certificates of its cluster, what a
+sensor spends once computing its committed keys, and what it spends
+computing a path from its stored leaves.
+
+What these measurements leave out: a sensor with committed keys generates
+each key twice, once when it computes its commitment and once when the
+generation comes, and only the second is inside the establishment timer;
+the host keeps the whole key tree, so the path is read and not computed
+inside that timer; and no figure includes the signed anchor of a later
+batch, 3,348 bytes and one ML-DSA-65 verification per device and batch. It writes
 raw samples in nanoseconds and exact object sizes, and computes no statistic.
 Frame counts and bytes on the air apply GarudaNet's framing rule
 (`garudanet::transport::framed_len`) to the objects of both sides.

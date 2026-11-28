@@ -4,11 +4,13 @@
 mod join;
 mod link;
 mod mask_keys;
+mod merkle;
 mod rounds;
 mod secagg;
 pub use join::*;
 pub use link::*;
 pub use mask_keys::*;
+pub use merkle::*;
 pub use rounds::*;
 pub use secagg::*;
 

@@ -18,6 +18,7 @@ pub mod frame;
 pub mod join;
 #[cfg(feature = "pqc")]
 pub mod mask_keys;
+pub mod merkle;
 pub mod persistence;
 #[cfg(feature = "pqc")]
 pub mod pqc;

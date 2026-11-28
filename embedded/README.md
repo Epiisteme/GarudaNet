@@ -52,6 +52,19 @@ one generation. `SensorMaskKeys<M>` holds no secret: the ML-KEM key, the
 shared secrets and the roots stay behind `MaskKeyStore`, and the verified
 keys and certificate digests of the peers come from `PeerDirectory`.
 
+A sensor whose certificate commits its generation keys
+(`security/merkle-certificates.md`) advertises its key with an inclusion path
+and no signature. Its store rebuilds the committed key of the generation in
+`generate_mask_key`, draws a 16-byte value for the attempt in
+`mask_key_nonce`, returns the path in `mask_key_path` and replaces the chain
+seed by its successor in `retire_mask_key`, which `finish` calls after the
+key is erased and before the roots are committed; `finish` commits no root
+until `mask_key_retired` holds. The defaults of these four methods refuse,
+so a store without them cannot serve a committed sensor. `PeerDirectory`
+must report each peer's commitment through `key_commitment`. Such an
+advertisement is `825 + 32 h` bytes for a tree of height `h`, 1,081 bytes
+for 256 generations. The sizes below are those of signed keys.
+
 | Object | Bytes | Where it lives |
 | --- | ---: | --- |
 | own advertisement | 3,229 | caller buffer |

@@ -141,6 +141,16 @@ impl MlKem512GenerationKey {
         Self { key: Some(key) }
     }
 
+    /// The key that FIPS 203 key generation yields from the 64-byte seed
+    /// `d || z`. A sensor that committed its generation keys rebuilds each
+    /// one this way.
+    pub fn from_seed(seed: &[u8; 64]) -> Self {
+        let mut seed = ml_kem::Seed::from(*seed);
+        let key = ml_kem::ml_kem_512::DecapsulationKey::from_seed(seed);
+        seed.zeroize();
+        Self { key: Some(key) }
+    }
+
     pub fn public_key_bytes(&self) -> Result<Vec<u8>> {
         let key = self.key.as_ref().ok_or(Error::InvalidState)?;
         Ok(key.encapsulation_key().to_bytes().as_slice().to_vec())

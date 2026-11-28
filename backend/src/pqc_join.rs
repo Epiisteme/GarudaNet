@@ -49,9 +49,32 @@ pub fn issue_ml_dsa_certificate(
         valid_from,
         valid_until,
         pa_signature: Vec::new(),
+        key_commitment: None,
     };
     certificate.issue(provisioning_authority);
     certificate
+}
+
+/// A certificate for `identity` that the authority has yet to certify: the
+/// input of [`crate::merkle::issue_merkle_certificates`]. A sensor that
+/// commits its generation keys passes the commitment.
+pub fn unissued_certificate(
+    device_id: NodeId,
+    role: DeviceRole,
+    valid_from: Epoch,
+    valid_until: Epoch,
+    identity: &impl DeviceIdentity,
+    key_commitment: Option<crate::merkle::KeyCommitment>,
+) -> DeviceCertificate {
+    DeviceCertificate {
+        device_id,
+        role,
+        verifying_key: identity.public_key_bytes(),
+        valid_from,
+        valid_until,
+        pa_signature: Vec::new(),
+        key_commitment,
+    }
 }
 
 pub(crate) fn verifier_from_certificate(

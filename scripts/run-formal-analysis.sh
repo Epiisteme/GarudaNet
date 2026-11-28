@@ -71,6 +71,21 @@ sensor_post_compromise_rekey_keys_are_secret
 gateway_post_compromise_rekey_keys_are_secret
 EOF
       ;;
+    garudanet_merkle.spthy)
+      cat <<'EOF'
+honest_join_is_executable
+a_device_of_the_batch_joins_as_itself
+only_devices_of_the_batch_are_accepted
+accepted_commitment_is_the_certified_one
+gateway_authenticates_sensor
+sensor_authenticates_gateway
+gateway_commit_is_injective
+sensor_commit_is_injective
+ephemeral_key_erased_before_m3
+sensor_session_keys_are_secret
+gateway_session_keys_are_secret
+EOF
+      ;;
     *)
       echo "no expected-lemma manifest for $1" >&2
       exit 2
@@ -83,10 +98,20 @@ run_model() {
   name=$(basename "$model" .spthy)
   base=$(basename "$model")
 
+  options=""
   case "$base" in
     garudanet.spthy)
       prefix="tamarin"
       hash_file="$RESULTS/model-sha256.txt"
+      ;;
+    garudanet_merkle.spthy)
+      prefix="tamarin-merkle"
+      hash_file="$RESULTS/merkle-model-sha256.txt"
+      # Eight verifying rules, one per leaf position. The two executability
+      # lemmas are found by sequential depth-first search and not by the
+      # default order, and the derivation check needs more than its default
+      # five seconds on a loaded host; it is run to completion.
+      options="--stop-on-trace=SEQDFS --derivcheck-timeout=0"
       ;;
     garudanet_adversarial.spthy)
       prefix="tamarin-adversarial"
@@ -108,7 +133,8 @@ run_model() {
 
   # --quit-on-warning prevents well-formedness or source-analysis warnings
   # from being mistaken for successful formal evidence.
-  tamarin-prover --prove --quit-on-warning "$model" > "$proof"
+  # shellcheck disable=SC2086
+  tamarin-prover --prove --quit-on-warning $options "$model" > "$proof"
 
   grep -E '^(  )?[A-Za-z0-9_]+ \(all-traces\):|^(  )?[A-Za-z0-9_]+ \(exists-trace\):|verified|falsified|analysis incomplete|processing time' \
     "$proof" > "$summary" || true
@@ -137,6 +163,7 @@ else
   run_model security/model/garudanet.spthy
   run_model security/model/garudanet_adversarial.spthy
   run_model security/model/garudanet_rekey.spthy
+  run_model security/model/garudanet_merkle.spthy
 fi
 
 echo "Tamarin evidence written to $RESULTS"

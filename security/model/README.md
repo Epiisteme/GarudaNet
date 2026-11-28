@@ -1,12 +1,13 @@
 # GarudaNet symbolic models
 
-The formal suite contains three executable Tamarin theories:
+The formal suite contains four executable Tamarin theories:
 
 | Theory | Scope | Verified lemmas |
 | --- | --- | ---: |
 | `garudanet.spthy` | Serialized M1-M4 authenticated join, secrecy, authentication and ML-KEM key erasure | 11 |
 | `garudanet_adversarial.spthy` | Bounded policy refinement for request/response downgrade, exact M3/M4 replay and time-ordered revocation | 13 |
 | `garudanet_rekey.spthy` | Bounded post-compromise rekey after full disclosure of the old traffic keys | 9 |
+| `garudanet_merkle.spthy` | The M1-M4 join when certificates are certified in a batch and judged against its Merkle anchor, with an attacker that owns a certificate of the same batch | 11 |
 
 Every wire message crosses an `Out`/`In` boundary and is therefore controlled
 by a Dolev-Yao active network attacker. Internal refinement facts are called
@@ -89,3 +90,38 @@ claim requires all lemmas to verify on the pinned Tamarin version, an external
 model review, and a documented correspondence between model actions and Rust
 state transitions. The repository's benchmark records formal-tool evidence as
 pending when Tamarin is unavailable.
+
+## The join under a Merkle anchor
+
+`garudanet_merkle.spthy` is `garudanet.spthy` with the authority's signature
+replaced by an inclusion proof. The authority has no key: at setup it hashes
+three certificates and a void leaf into a tree of height two and the root is
+given to every device. There is one verifying rule per position of the leaf,
+eight in all, each stating as a pattern on the anchor the root that the
+offered certificate and siblings must hash to, so the hashing is modelled and
+not replaced by a list of certified devices. The third certificate belongs to
+a sensor whose signing key the attacker holds from the start; the attacker
+therefore knows every leaf and node and owns a valid certificate of the batch.
+
+It proves the properties of the base model with no exception for a
+compromised authority, and three more: the attacker's device can join as
+itself (non-vacuity), no device outside the batch is accepted, and the
+key commitment a gateway reads from the sensor's certificate is the one that
+was certified.
+
+Two mutants were run to check that the lemmas can fail. With the inclusion
+pattern removed from the gateway's rules, `only_devices_of_the_batch_are_accepted`,
+`accepted_commitment_is_the_certified_one` and `gateway_authenticates_sensor`
+are falsified. With it removed from the sensor's rules,
+`sensor_authenticates_gateway` and `sensor_session_keys_are_secret` are
+falsified.
+
+What it does not cover: the hash is a free function, so collision and
+preimage resistance of Ascon-Hash256 are assumed; the tree has height two;
+anchors of later batches (`SignedAnchor`) are not modelled; and pairwise
+mask-key establishment, with signed or with committed generation keys, is
+not in any of the symbolic models. The checks that authenticate a committed
+key are covered by tests and by the argument in
+`security/merkle-certificates.md`.
+
+Run it with `scripts/run-formal-analysis.sh security/model/garudanet_merkle.spthy`.

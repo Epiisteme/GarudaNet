@@ -1,0 +1,472 @@
+theory GarudaNetMerkle
+begin
+
+builtins: hashing, asymmetric-encryption, symmetric-encryption, signing
+
+functions: kdf/3
+
+/*
+ * Symbolic model of the GarudaNet M1-M4 join when certificates are certified
+ * in a batch and judged against the batch's Merkle anchor.
+ *
+ * It is garudanet.spthy with one change of mechanism. The provisioning
+ * authority has no key here. At setup it hashes the certificates of a batch
+ * into a tree of height two and every device receives the root. A
+ * certificate is accompanied by its inclusion proof, the position and the
+ * sibling at each level, and a verifier recomputes the root from the
+ * certificate it was shown. Leaves and interior nodes are hashed under
+ * different labels, as in the implementation. A verifying rule exists once
+ * per position of the leaf, four times in a tree of height two: each
+ * variant states, as a pattern on the anchor, the root that the offered
+ * certificate and siblings must hash to. A proof has exactly two levels.
+ *
+ * The batch holds the sensor, the gateway and a second sensor whose signing
+ * key the attacker has from the start, so the attacker owns a valid
+ * certificate of the same batch, knows every leaf and every interior node,
+ * and may join as that sensor. The sensor's certificate carries a commitment
+ * to its mask-key generation keys; the model treats it as an opaque value
+ * and proves that the value a gateway accepts is the one that was certified.
+ *
+ * As in garudanet.spthy, every wire message is under Dolev-Yao control,
+ * ML-KEM is abstracted as asymmetric encryption, and the model proves the
+ * construction, not the computational security of ML-KEM, ML-DSA or
+ * Ascon-Hash256. The hash is a free function: collision and preimage
+ * resistance of Ascon-Hash256 are assumed.
+ */
+
+restriction Equality:
+  "All x y #i. Eq(x,y)@i ==> x = y"
+
+restriction Inequality:
+  "All x #i. Neq(x,x)@i ==> F"
+
+restriction UniqueSetup:
+  "All #i #j. Setup()@i & Setup()@j ==> #i = #j"
+
+restriction UniqueEphemeralReveal:
+  "All sensor_nonce #i #j.
+     EphemeralKeyReveal(sensor_nonce)@i
+   & EphemeralKeyReveal(sensor_nonce)@j
+   ==> #i = #j"
+
+restriction NoRevealAfterErasure:
+  "All sensor_nonce #erased #revealed.
+     EphemeralKeyErased(sensor_nonce)@erased
+   & EphemeralKeyReveal(sensor_nonce)@revealed
+   ==> #revealed < #erased"
+
+rule Setup:
+  let
+    sensor_cert = <'certificate', 'sensor-01', 'sensor', pk(~sensor_sk),
+                   'valid-from-0', 'valid-until-100', ~key_commitment>
+    gateway_cert = <'certificate', 'gateway-01', 'gateway', pk(~gateway_sk),
+                    'valid-from-0', 'valid-until-100', 'no-commitment'>
+    other_cert = <'certificate', 'sensor-02', 'sensor', pk(~other_sk),
+                  'valid-from-0', 'valid-until-100', 'no-commitment'>
+    leaf_sensor = h(<'merkle-leaf', sensor_cert>)
+    leaf_gateway = h(<'merkle-leaf', gateway_cert>)
+    leaf_other = h(<'merkle-leaf', other_cert>)
+    leaf_void = h('merkle-void')
+    node_left = h(<'merkle-node', leaf_sensor, leaf_gateway>)
+    node_right = h(<'merkle-node', leaf_other, leaf_void>)
+    root = h(<'merkle-node', node_left, node_right>)
+    sensor_proof = <'left', leaf_gateway, 'left', node_right>
+    gateway_proof = <'right', leaf_sensor, 'left', node_right>
+    other_proof = <'left', leaf_void, 'right', node_left>
+  in
+  [ Fr(~sensor_sk), Fr(~gateway_sk), Fr(~other_sk), Fr(~key_commitment) ]
+  --[ Setup(), CertifiedCommitment('sensor-01', ~key_commitment) ]->
+  [ !Anchor(root),
+    !SensorCredential(~sensor_sk, sensor_cert, sensor_proof),
+    !GatewayCredential(~gateway_sk, gateway_cert, gateway_proof),
+    Out(root),
+    Out(pk(~sensor_sk)),
+    Out(pk(~gateway_sk)),
+    Out(<sensor_cert, sensor_proof>),
+    Out(<gateway_cert, gateway_proof>),
+    /* A device of the same batch is the attacker's from the start. */
+    Out(<other_cert, other_proof>),
+    Out(~other_sk) ]
+
+/* M1: sensor certificate with its proof, ephemeral ML-KEM public key, nonce
+ * and suite. */
+rule SensorSendM1:
+  let
+    m1 = <'M1', sensor_cert, sensor_proof, pk(~kem_sk),
+          ~sensor_nonce, 'suite-0001'>
+  in
+  [ !SensorCredential(sensor_sk, sensor_cert, sensor_proof),
+    In('start-join'), Fr(~kem_sk), Fr(~sensor_nonce) ]
+  --[ SensorStarted(~sensor_nonce),
+      SensorSentM1(~sensor_nonce, m1) ]->
+  [ StSensorWaitM2(~sensor_nonce, sensor_sk, ~kem_sk, m1),
+    !EphemeralKemKey(~sensor_nonce, ~kem_sk),
+    Out(m1) ]
+
+/*
+ * M2: the gateway checks that the sensor certificate is a leaf of the batch,
+ * for whichever sensor presents one, encapsulates, binds every field,
+ * the certificate's proof and commitment included, into the transcript and
+ * signs it.
+ */
+rule GatewayReceiveM1SendM2_left_left:
+  let
+    sensor_cert = <'certificate', sensor_id, 'sensor', sensor_pk,
+                   'valid-from-0', 'valid-until-100', commitment>
+    sensor_proof = <'left', s0, 'left', s1>
+    m1 = <'M1', sensor_cert, sensor_proof, ephemeral_pk,
+          sensor_nonce, 'suite-0001'>
+    parameters = <'parameters', 'cluster-1', 'threshold-22',
+                  'dimensions-4', 'suite-0001'>
+    kem_ciphertext = aenc(~shared_secret, ephemeral_pk)
+    transcript = h(<'EPICWSN-v1/join-transcript', m1, kem_ciphertext,
+                     gateway_cert, gateway_proof, parameters>)
+    uplink_key = kdf(~shared_secret, transcript, 'link-up')
+    downlink_key = kdf(~shared_secret, transcript, 'link-down')
+    m2 = <'M2', kem_ciphertext, gateway_cert, gateway_proof,
+          parameters, sign(transcript, gateway_sk)>
+  in
+  [ !Anchor(h(<'merkle-node', h(<'merkle-node', h(<'merkle-leaf', sensor_cert>), s0>), s1>)),
+    !GatewayCredential(gateway_sk, gateway_cert, gateway_proof),
+    In(m1), Fr(~shared_secret) ]
+  --[ GatewayAcceptedSuite(sensor_nonce, 'suite-0001'),
+      GatewaySawCommitment(sensor_id, commitment),
+      GatewaySentM2(sensor_nonce, transcript, uplink_key, downlink_key) ]->
+  [ StGatewayWaitM3(sensor_id, sensor_nonce, sensor_pk, transcript,
+                    uplink_key, downlink_key),
+    Out(m2) ]
+
+rule GatewayReceiveM1SendM2_left_right:
+  let
+    sensor_cert = <'certificate', sensor_id, 'sensor', sensor_pk,
+                   'valid-from-0', 'valid-until-100', commitment>
+    sensor_proof = <'left', s0, 'right', s1>
+    m1 = <'M1', sensor_cert, sensor_proof, ephemeral_pk,
+          sensor_nonce, 'suite-0001'>
+    parameters = <'parameters', 'cluster-1', 'threshold-22',
+                  'dimensions-4', 'suite-0001'>
+    kem_ciphertext = aenc(~shared_secret, ephemeral_pk)
+    transcript = h(<'EPICWSN-v1/join-transcript', m1, kem_ciphertext,
+                     gateway_cert, gateway_proof, parameters>)
+    uplink_key = kdf(~shared_secret, transcript, 'link-up')
+    downlink_key = kdf(~shared_secret, transcript, 'link-down')
+    m2 = <'M2', kem_ciphertext, gateway_cert, gateway_proof,
+          parameters, sign(transcript, gateway_sk)>
+  in
+  [ !Anchor(h(<'merkle-node', s1, h(<'merkle-node', h(<'merkle-leaf', sensor_cert>), s0>)>)),
+    !GatewayCredential(gateway_sk, gateway_cert, gateway_proof),
+    In(m1), Fr(~shared_secret) ]
+  --[ GatewayAcceptedSuite(sensor_nonce, 'suite-0001'),
+      GatewaySawCommitment(sensor_id, commitment),
+      GatewaySentM2(sensor_nonce, transcript, uplink_key, downlink_key) ]->
+  [ StGatewayWaitM3(sensor_id, sensor_nonce, sensor_pk, transcript,
+                    uplink_key, downlink_key),
+    Out(m2) ]
+
+rule GatewayReceiveM1SendM2_right_left:
+  let
+    sensor_cert = <'certificate', sensor_id, 'sensor', sensor_pk,
+                   'valid-from-0', 'valid-until-100', commitment>
+    sensor_proof = <'right', s0, 'left', s1>
+    m1 = <'M1', sensor_cert, sensor_proof, ephemeral_pk,
+          sensor_nonce, 'suite-0001'>
+    parameters = <'parameters', 'cluster-1', 'threshold-22',
+                  'dimensions-4', 'suite-0001'>
+    kem_ciphertext = aenc(~shared_secret, ephemeral_pk)
+    transcript = h(<'EPICWSN-v1/join-transcript', m1, kem_ciphertext,
+                     gateway_cert, gateway_proof, parameters>)
+    uplink_key = kdf(~shared_secret, transcript, 'link-up')
+    downlink_key = kdf(~shared_secret, transcript, 'link-down')
+    m2 = <'M2', kem_ciphertext, gateway_cert, gateway_proof,
+          parameters, sign(transcript, gateway_sk)>
+  in
+  [ !Anchor(h(<'merkle-node', h(<'merkle-node', s0, h(<'merkle-leaf', sensor_cert>)>), s1>)),
+    !GatewayCredential(gateway_sk, gateway_cert, gateway_proof),
+    In(m1), Fr(~shared_secret) ]
+  --[ GatewayAcceptedSuite(sensor_nonce, 'suite-0001'),
+      GatewaySawCommitment(sensor_id, commitment),
+      GatewaySentM2(sensor_nonce, transcript, uplink_key, downlink_key) ]->
+  [ StGatewayWaitM3(sensor_id, sensor_nonce, sensor_pk, transcript,
+                    uplink_key, downlink_key),
+    Out(m2) ]
+
+rule GatewayReceiveM1SendM2_right_right:
+  let
+    sensor_cert = <'certificate', sensor_id, 'sensor', sensor_pk,
+                   'valid-from-0', 'valid-until-100', commitment>
+    sensor_proof = <'right', s0, 'right', s1>
+    m1 = <'M1', sensor_cert, sensor_proof, ephemeral_pk,
+          sensor_nonce, 'suite-0001'>
+    parameters = <'parameters', 'cluster-1', 'threshold-22',
+                  'dimensions-4', 'suite-0001'>
+    kem_ciphertext = aenc(~shared_secret, ephemeral_pk)
+    transcript = h(<'EPICWSN-v1/join-transcript', m1, kem_ciphertext,
+                     gateway_cert, gateway_proof, parameters>)
+    uplink_key = kdf(~shared_secret, transcript, 'link-up')
+    downlink_key = kdf(~shared_secret, transcript, 'link-down')
+    m2 = <'M2', kem_ciphertext, gateway_cert, gateway_proof,
+          parameters, sign(transcript, gateway_sk)>
+  in
+  [ !Anchor(h(<'merkle-node', s1, h(<'merkle-node', s0, h(<'merkle-leaf', sensor_cert>)>)>)),
+    !GatewayCredential(gateway_sk, gateway_cert, gateway_proof),
+    In(m1), Fr(~shared_secret) ]
+  --[ GatewayAcceptedSuite(sensor_nonce, 'suite-0001'),
+      GatewaySawCommitment(sensor_id, commitment),
+      GatewaySentM2(sensor_nonce, transcript, uplink_key, downlink_key) ]->
+  [ StGatewayWaitM3(sensor_id, sensor_nonce, sensor_pk, transcript,
+                    uplink_key, downlink_key),
+    Out(m2) ]
+
+/*
+ * M3: the sensor checks that the gateway certificate is a leaf of the batch
+ * with the gateway role, verifies the transcript signature, decapsulates,
+ * signs the confirmation and proves possession of the uplink key.
+ */
+rule SensorReceiveM2SendM3_left_left:
+  let
+    gateway_cert = <'certificate', gateway_id, 'gateway', gateway_pk,
+                    'valid-from-0', 'valid-until-100', gateway_commitment>
+    gateway_proof = <'left', s0, 'left', s1>
+    parameters = <'parameters', 'cluster-1', 'threshold-22',
+                  'dimensions-4', 'suite-0001'>
+    kem_ciphertext = aenc(shared_secret, pk(kem_sk))
+    transcript = h(<'EPICWSN-v1/join-transcript', m1, kem_ciphertext,
+                     gateway_cert, gateway_proof, parameters>)
+    uplink_key = kdf(shared_secret, transcript, 'link-up')
+    downlink_key = kdf(shared_secret, transcript, 'link-down')
+    confirmation = h(<'EPICWSN-v1/join-confirmation', transcript>)
+    m2 = <'M2', kem_ciphertext, gateway_cert, gateway_proof,
+          parameters, gateway_transcript_sig>
+    m3 = <'M3', sign(confirmation, sensor_sk),
+          senc(<'EPICWSN-v1/finished', transcript>, uplink_key)>
+  in
+  [ !Anchor(h(<'merkle-node', h(<'merkle-node', h(<'merkle-leaf', gateway_cert>), s0>), s1>)),
+    StSensorWaitM2(sensor_nonce, sensor_sk, kem_sk, m1),
+    !EphemeralKemKey(sensor_nonce, kem_sk),
+    In(m2) ]
+  --[ Eq(verify(gateway_transcript_sig, transcript, gateway_pk), true),
+      EphemeralKeyErased(sensor_nonce),
+      SensorAuthenticatedGateway(sensor_nonce, transcript),
+      SensorSentM3(sensor_nonce, transcript, uplink_key, downlink_key) ]->
+  [ StSensorWaitM4(sensor_nonce, transcript, uplink_key, downlink_key),
+    Out(m3) ]
+
+rule SensorReceiveM2SendM3_left_right:
+  let
+    gateway_cert = <'certificate', gateway_id, 'gateway', gateway_pk,
+                    'valid-from-0', 'valid-until-100', gateway_commitment>
+    gateway_proof = <'left', s0, 'right', s1>
+    parameters = <'parameters', 'cluster-1', 'threshold-22',
+                  'dimensions-4', 'suite-0001'>
+    kem_ciphertext = aenc(shared_secret, pk(kem_sk))
+    transcript = h(<'EPICWSN-v1/join-transcript', m1, kem_ciphertext,
+                     gateway_cert, gateway_proof, parameters>)
+    uplink_key = kdf(shared_secret, transcript, 'link-up')
+    downlink_key = kdf(shared_secret, transcript, 'link-down')
+    confirmation = h(<'EPICWSN-v1/join-confirmation', transcript>)
+    m2 = <'M2', kem_ciphertext, gateway_cert, gateway_proof,
+          parameters, gateway_transcript_sig>
+    m3 = <'M3', sign(confirmation, sensor_sk),
+          senc(<'EPICWSN-v1/finished', transcript>, uplink_key)>
+  in
+  [ !Anchor(h(<'merkle-node', s1, h(<'merkle-node', h(<'merkle-leaf', gateway_cert>), s0>)>)),
+    StSensorWaitM2(sensor_nonce, sensor_sk, kem_sk, m1),
+    !EphemeralKemKey(sensor_nonce, kem_sk),
+    In(m2) ]
+  --[ Eq(verify(gateway_transcript_sig, transcript, gateway_pk), true),
+      EphemeralKeyErased(sensor_nonce),
+      SensorAuthenticatedGateway(sensor_nonce, transcript),
+      SensorSentM3(sensor_nonce, transcript, uplink_key, downlink_key) ]->
+  [ StSensorWaitM4(sensor_nonce, transcript, uplink_key, downlink_key),
+    Out(m3) ]
+
+rule SensorReceiveM2SendM3_right_left:
+  let
+    gateway_cert = <'certificate', gateway_id, 'gateway', gateway_pk,
+                    'valid-from-0', 'valid-until-100', gateway_commitment>
+    gateway_proof = <'right', s0, 'left', s1>
+    parameters = <'parameters', 'cluster-1', 'threshold-22',
+                  'dimensions-4', 'suite-0001'>
+    kem_ciphertext = aenc(shared_secret, pk(kem_sk))
+    transcript = h(<'EPICWSN-v1/join-transcript', m1, kem_ciphertext,
+                     gateway_cert, gateway_proof, parameters>)
+    uplink_key = kdf(shared_secret, transcript, 'link-up')
+    downlink_key = kdf(shared_secret, transcript, 'link-down')
+    confirmation = h(<'EPICWSN-v1/join-confirmation', transcript>)
+    m2 = <'M2', kem_ciphertext, gateway_cert, gateway_proof,
+          parameters, gateway_transcript_sig>
+    m3 = <'M3', sign(confirmation, sensor_sk),
+          senc(<'EPICWSN-v1/finished', transcript>, uplink_key)>
+  in
+  [ !Anchor(h(<'merkle-node', h(<'merkle-node', s0, h(<'merkle-leaf', gateway_cert>)>), s1>)),
+    StSensorWaitM2(sensor_nonce, sensor_sk, kem_sk, m1),
+    !EphemeralKemKey(sensor_nonce, kem_sk),
+    In(m2) ]
+  --[ Eq(verify(gateway_transcript_sig, transcript, gateway_pk), true),
+      EphemeralKeyErased(sensor_nonce),
+      SensorAuthenticatedGateway(sensor_nonce, transcript),
+      SensorSentM3(sensor_nonce, transcript, uplink_key, downlink_key) ]->
+  [ StSensorWaitM4(sensor_nonce, transcript, uplink_key, downlink_key),
+    Out(m3) ]
+
+rule SensorReceiveM2SendM3_right_right:
+  let
+    gateway_cert = <'certificate', gateway_id, 'gateway', gateway_pk,
+                    'valid-from-0', 'valid-until-100', gateway_commitment>
+    gateway_proof = <'right', s0, 'right', s1>
+    parameters = <'parameters', 'cluster-1', 'threshold-22',
+                  'dimensions-4', 'suite-0001'>
+    kem_ciphertext = aenc(shared_secret, pk(kem_sk))
+    transcript = h(<'EPICWSN-v1/join-transcript', m1, kem_ciphertext,
+                     gateway_cert, gateway_proof, parameters>)
+    uplink_key = kdf(shared_secret, transcript, 'link-up')
+    downlink_key = kdf(shared_secret, transcript, 'link-down')
+    confirmation = h(<'EPICWSN-v1/join-confirmation', transcript>)
+    m2 = <'M2', kem_ciphertext, gateway_cert, gateway_proof,
+          parameters, gateway_transcript_sig>
+    m3 = <'M3', sign(confirmation, sensor_sk),
+          senc(<'EPICWSN-v1/finished', transcript>, uplink_key)>
+  in
+  [ !Anchor(h(<'merkle-node', s1, h(<'merkle-node', s0, h(<'merkle-leaf', gateway_cert>)>)>)),
+    StSensorWaitM2(sensor_nonce, sensor_sk, kem_sk, m1),
+    !EphemeralKemKey(sensor_nonce, kem_sk),
+    In(m2) ]
+  --[ Eq(verify(gateway_transcript_sig, transcript, gateway_pk), true),
+      EphemeralKeyErased(sensor_nonce),
+      SensorAuthenticatedGateway(sensor_nonce, transcript),
+      SensorSentM3(sensor_nonce, transcript, uplink_key, downlink_key) ]->
+  [ StSensorWaitM4(sensor_nonce, transcript, uplink_key, downlink_key),
+    Out(m3) ]
+
+rule GatewayReceiveM3SendM4:
+  let
+    confirmation = h(<'EPICWSN-v1/join-confirmation', transcript>)
+    m3 = <'M3', sensor_confirmation_sig, encrypted_finished>
+    m4 = <'M4',
+          senc(<'EPICWSN-v1/roster-confirmed', transcript>, downlink_key)>
+  in
+  [ StGatewayWaitM3(sensor_id, sensor_nonce, sensor_pk, transcript,
+                    uplink_key, downlink_key),
+    In(m3) ]
+  --[ Eq(verify(sensor_confirmation_sig, confirmation, sensor_pk), true),
+      Eq(sdec(encrypted_finished, uplink_key),
+         <'EPICWSN-v1/finished', transcript>),
+      GatewayCommitFor(sensor_id, sensor_nonce),
+      GatewayCommit(sensor_nonce, transcript, uplink_key, downlink_key) ]->
+  [ !GatewaySession(sensor_nonce, transcript, uplink_key, downlink_key),
+    Out(m4) ]
+
+rule SensorReceiveM4Commit:
+  let
+    m4 = <'M4', encrypted_roster_ack>
+  in
+  [ StSensorWaitM4(sensor_nonce, transcript, uplink_key, downlink_key),
+    In(m4) ]
+  --[ Eq(sdec(encrypted_roster_ack, downlink_key),
+         <'EPICWSN-v1/roster-confirmed', transcript>),
+      SensorCommit(sensor_nonce, transcript, uplink_key, downlink_key) ]->
+  [ !SensorSession(sensor_nonce, transcript, uplink_key, downlink_key) ]
+
+/* There is no authority key to reveal: nothing the authority holds after
+ * the batch is issued can make a certificate verify against the anchor. */
+rule RevealSensorSigningKey:
+  [ !SensorCredential(sensor_sk, sensor_cert, sensor_proof) ]
+  --[ LongTermKeyReveal('sensor-01') ]->
+  [ Out(sensor_sk) ]
+
+rule RevealGatewaySigningKey:
+  [ !GatewayCredential(gateway_sk, gateway_cert, gateway_proof) ]
+  --[ LongTermKeyReveal('gateway-01') ]->
+  [ Out(gateway_sk) ]
+
+rule RevealEphemeralKemKey:
+  [ !EphemeralKemKey(sensor_nonce, kem_sk) ]
+  --[ EphemeralKeyReveal(sensor_nonce) ]->
+  [ Out(kem_sk) ]
+
+/* Non-vacuity: an honest join completes, and the attacker's own device of
+ * the batch can join as itself. With eight verifying rules the default
+ * search order does not find these traces; the consecutive heuristic does. */
+lemma honest_join_is_executable [heuristic=C]:
+  exists-trace
+  "Ex sensor_nonce transcript uplink_key downlink_key #g #s.
+     GatewayCommit(sensor_nonce, transcript, uplink_key, downlink_key)@g
+   & SensorCommit(sensor_nonce, transcript, uplink_key, downlink_key)@s
+   & #g < #s"
+
+lemma a_device_of_the_batch_joins_as_itself [heuristic=C]:
+  exists-trace
+  "Ex sensor_nonce #i. GatewayCommitFor('sensor-02', sensor_nonce)@i"
+
+/* Only a certificate of the batch is accepted, although the attacker knows
+ * every leaf and node of the tree and owns one of its certificates. */
+lemma only_devices_of_the_batch_are_accepted:
+  "All sensor_id sensor_nonce #i.
+     GatewayCommitFor(sensor_id, sensor_nonce)@i
+   ==> sensor_id = 'sensor-01' | sensor_id = 'sensor-02'"
+
+/* The commitment a gateway reads from the sensor's certificate is the one
+ * that was certified. */
+lemma accepted_commitment_is_the_certified_one:
+  "All certified seen #i #j.
+     CertifiedCommitment('sensor-01', certified)@i
+   & GatewaySawCommitment('sensor-01', seen)@j
+   ==> certified = seen"
+
+/* Authentication, with no disjunct for the authority: the attacker's own
+ * certificate of the same batch does not help it pass for the sensor or
+ * for the gateway. */
+lemma gateway_authenticates_sensor:
+  "All sensor_nonce transcript uplink_key downlink_key #i.
+     GatewayCommit(sensor_nonce, transcript, uplink_key, downlink_key)@i
+   & GatewayCommitFor('sensor-01', sensor_nonce)@i
+   ==> (Ex #j.
+          SensorSentM3(sensor_nonce, transcript, uplink_key, downlink_key)@j
+        & #j < #i)
+     | (Ex #r. LongTermKeyReveal('sensor-01')@r & #r < #i)"
+
+lemma sensor_authenticates_gateway:
+  "All sensor_nonce transcript uplink_key downlink_key #i.
+     SensorCommit(sensor_nonce, transcript, uplink_key, downlink_key)@i
+   ==> (Ex #j.
+          GatewayCommit(sensor_nonce, transcript, uplink_key, downlink_key)@j
+        & #j < #i)
+     | (Ex #r. LongTermKeyReveal('gateway-01')@r & #r < #i)
+     | (Ex #r. EphemeralKeyReveal(sensor_nonce)@r & #r < #i)"
+
+lemma gateway_commit_is_injective:
+  "All sensor_nonce transcript uplink_key downlink_key #i #j.
+     GatewayCommit(sensor_nonce, transcript, uplink_key, downlink_key)@i
+   & GatewayCommit(sensor_nonce, transcript, uplink_key, downlink_key)@j
+   ==> #i = #j"
+
+lemma sensor_commit_is_injective:
+  "All sensor_nonce transcript uplink_key downlink_key #i #j.
+     SensorCommit(sensor_nonce, transcript, uplink_key, downlink_key)@i
+   & SensorCommit(sensor_nonce, transcript, uplink_key, downlink_key)@j
+   ==> #i = #j"
+
+lemma ephemeral_key_erased_before_m3:
+  "All sensor_nonce transcript uplink_key downlink_key #i.
+     SensorSentM3(sensor_nonce, transcript, uplink_key, downlink_key)@i
+   ==> EphemeralKeyErased(sensor_nonce)@i"
+
+/* Secrecy for uncompromised runs, again with no authority to compromise. */
+lemma sensor_session_keys_are_secret:
+  "All sensor_nonce transcript uplink_key downlink_key #i.
+     SensorCommit(sensor_nonce, transcript, uplink_key, downlink_key)@i
+   ==> ((not (Ex #j. K(uplink_key)@j))
+      & (not (Ex #k. K(downlink_key)@k)))
+     | (Ex #r. LongTermKeyReveal('gateway-01')@r & #r < #i)
+     | (Ex #r. EphemeralKeyReveal(sensor_nonce)@r)"
+
+lemma gateway_session_keys_are_secret:
+  "All sensor_nonce transcript uplink_key downlink_key #i.
+     GatewayCommit(sensor_nonce, transcript, uplink_key, downlink_key)@i
+   & GatewayCommitFor('sensor-01', sensor_nonce)@i
+   ==> ((not (Ex #j. K(uplink_key)@j))
+      & (not (Ex #k. K(downlink_key)@k)))
+     | (Ex #r. LongTermKeyReveal('sensor-01')@r & #r < #i)
+     | (Ex #r. EphemeralKeyReveal(sensor_nonce)@r)"
+
+end

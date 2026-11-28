@@ -29,6 +29,8 @@ Version: 1.1
 | A10 | Device certificates | Public | Certificate validity period |
 | A11 | Configuration (cluster topology, thresholds) | Integrity-protected | Per-deployment |
 | A12 | Firmware image | Integrity-protected | Per-update |
+| A13 | Merkle anchor of a certificate batch (where certificates are hash-based) | Integrity-protected; public | Until the batch is retired |
+| A14 | Seed of a sensor's committed generation keys (where keys are committed) | Secret; its current value yields every later key of the window and no earlier one | The committed window |
 
 ## Adversaries
 

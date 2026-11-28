@@ -52,6 +52,7 @@ pub fn issue_certificate(
         valid_from,
         valid_until,
         pa_signature: Vec::new(),
+        key_commitment: None,
     };
     certificate.issue(provisioning_authority);
     certificate

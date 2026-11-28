@@ -22,12 +22,18 @@ use garudanet::{
     crypto::os_random,
     error::Result,
     join::{DeviceRole, JoinParameters},
-    mask_keys::{PeerDirectory, establish_pairwise_roots},
+    mask_keys::{
+        CommittedMaskKeys, PeerDirectory, establish_pairwise_roots,
+        establish_pairwise_roots_committed,
+    },
+    merkle::{KeyCommitment, issue_merkle_certificates, path_from_leaves},
     pqc::{
         MlDsa44Identity, MlDsa65Identity, MlDsa65Verifier, MlKem512Decapsulator,
         ml_kem_512_encapsulate,
     },
-    pqc_join::{SensorJoin, gateway_accept_request, issue_ml_dsa_certificate},
+    pqc_join::{
+        SensorJoin, gateway_accept_request, issue_ml_dsa_certificate, unissued_certificate,
+    },
     protocol::{Aggregator, AttestationSigner, AttestationVerifier, SignedSurvivorRoster},
     rounds::{
         decode_echoes, decode_share_deliveries, encode_echoes, encode_share_deliveries,
@@ -48,6 +54,33 @@ use serde_json::{Value, json};
 
 const DIMENSIONS: usize = 4;
 const EPOCHS_PER_CASE: usize = 30;
+/// Height of the tree of a batch of certificates: 1,024 devices.
+const ANCHOR_HEIGHT: u8 = 10;
+/// Height of a sensor's tree of generation keys: 256 generations.
+const KEY_TREE_HEIGHT: u8 = 8;
+
+/// Certifies `certificates` in a batch of 1,024: the remaining leaves are
+/// certificates of other devices, so that the tree is as full, and a proof
+/// as long, as in a deployment of that size.
+fn certify_in_batch(
+    certificates: &mut Vec<garudanet::join::DeviceCertificate>,
+) -> garudanet::merkle::MerkleAnchor {
+    let wanted = certificates.len();
+    let filler = MlDsa44Identity::generate();
+    for id in 0..(1usize << ANCHOR_HEIGHT) - wanted {
+        certificates.push(unissued_certificate(
+            1_000 + id as NodeId,
+            DeviceRole::Sensor,
+            0,
+            10_000,
+            &filler,
+            None,
+        ));
+    }
+    let anchor = issue_merkle_certificates(ANCHOR_HEIGHT, certificates).unwrap();
+    certificates.truncate(wanted);
+    anchor
+}
 
 fn time<T>(reps: usize, mut f: impl FnMut() -> T) -> Vec<u64> {
     let mut out = Vec::with_capacity(reps);
@@ -384,6 +417,61 @@ fn primitives() -> BTreeMap<&'static str, Value> {
             dsa65_verifier.verify(&message, &dsa65_signature)
         ))),
     );
+
+    // The hash-based checks that stand in for two of those verifications:
+    // a sensor certificate against the anchor of a batch of 1,024, in place
+    // of an ML-DSA-65 verification, and an advertised ML-KEM key against a
+    // commitment to 256 generations, in place of an ML-DSA-44 verification.
+    let mut chain = CommittedMaskKeys::generate(1, 1, KEY_TREE_HEIGHT).unwrap();
+    let commitment = chain.commitment();
+    let mut batch = vec![unissued_certificate(
+        1,
+        DeviceRole::Sensor,
+        0,
+        10_000,
+        &dsa44,
+        Some(commitment),
+    )];
+    let anchor = certify_in_batch(&mut batch);
+    let certificate = batch.remove(0);
+    let certified = certificate.signing_bytes();
+    samples.insert(
+        "merkle_certificate_verify",
+        json!(time(reps, || assert!(
+            anchor.verify(&certified, &certificate.pa_signature)
+        ))),
+    );
+    let (key, path) = chain.key(1).unwrap();
+    let committed_key = key.public_key_bytes().unwrap();
+    samples.insert(
+        "committed_key_verify",
+        json!(time(reps, || assert!(commitment.verify(
+            1,
+            1,
+            &committed_key,
+            &path
+        )))),
+    );
+    // A device that stores only the leaves of its key tree computes the
+    // path from them when it advertises: 255 hashes.
+    let (_, _, leaves) = chain.state();
+    let leaves = leaves.to_vec();
+    samples.insert(
+        "committed_path_from_leaves",
+        json!(time(reps, || path_from_leaves(KEY_TREE_HEIGHT, &leaves, 0)
+            .unwrap())),
+    );
+    // What a sensor does once, when it is provisioned: 256 ML-KEM key
+    // generations and the tree over them.
+    samples.insert(
+        "committed_keys_generate",
+        json!(time(30, || CommittedMaskKeys::generate(
+            1,
+            1,
+            KEY_TREE_HEIGHT
+        )
+        .unwrap())),
+    );
     samples
 }
 
@@ -398,6 +486,15 @@ fn joins() -> Value {
     let (mut pq_ns, mut classical_ns) = (Vec::with_capacity(reps), Vec::with_capacity(reps));
     let (mut pq_sizes, mut classical_sizes) = ([0usize; 4], [0usize; 4]);
     let (mut pq_certificates, mut classical_certificates) = ([0usize; 2], [0usize; 2]);
+    let mut merkle_ns = Vec::with_capacity(reps);
+    let (mut merkle_sizes, mut merkle_certificates) = ([0usize; 4], [0usize; 2]);
+    // The commitment a sensor's certificate carries when its generation
+    // keys are committed. Its value does not affect the join.
+    let commitment = KeyCommitment {
+        first_generation: 1,
+        height: KEY_TREE_HEIGHT,
+        root: [0x3c; 32],
+    };
     for rep in 0..reps {
         let mut join_nonce = [0u8; 32];
         join_nonce[..8].copy_from_slice(&(rep as u64).to_le_bytes());
@@ -427,7 +524,7 @@ fn joins() -> Value {
             &pq_pa_verifier,
             &pq_gateway_certificate,
             &pq_gateway,
-            pq_parameters,
+            pq_parameters.clone(),
         )
         .unwrap();
         let (sensor, m3) = sensor
@@ -438,6 +535,49 @@ fn joins() -> Value {
         pq_ns.push(start.elapsed().as_nanos() as u64);
         assert_eq!(keys, gateway.keys);
         pq_sizes = [m1.len(), m2.len(), m3.len(), m4.len()];
+
+        // The same join with both certificates certified in a batch of
+        // 1,024 and judged against its anchor.
+        let merkle_gateway = MlDsa65Identity::generate();
+        let merkle_sensor = MlDsa44Identity::generate();
+        let mut batch = vec![
+            unissued_certificate(
+                1,
+                DeviceRole::Sensor,
+                0,
+                10_000,
+                &merkle_sensor,
+                Some(commitment),
+            ),
+            unissued_certificate(100, DeviceRole::Gateway, 0, 10_000, &merkle_gateway, None),
+        ];
+        let anchor = certify_in_batch(&mut batch);
+        let merkle_gateway_certificate = batch.pop().unwrap();
+        let merkle_sensor_certificate = batch.pop().unwrap();
+        merkle_certificates = [
+            merkle_sensor_certificate.encode().unwrap().len(),
+            merkle_gateway_certificate.encode().unwrap().len(),
+        ];
+        let start = Instant::now();
+        let (sensor, m1) = SensorJoin::begin(merkle_sensor_certificate, 1, join_nonce).unwrap();
+        let (gateway, m2) = gateway_accept_request(
+            &m1,
+            1,
+            &revoked,
+            &anchor,
+            &merkle_gateway_certificate,
+            &merkle_gateway,
+            pq_parameters.clone(),
+        )
+        .unwrap();
+        let (sensor, m3) = sensor
+            .handle_response(&m2, 1, &revoked, &anchor, &merkle_sensor)
+            .unwrap();
+        let (gateway, m4) = gateway.handle_confirmation(&m3).unwrap();
+        let keys = sensor.handle_roster_ack(&m4).unwrap();
+        merkle_ns.push(start.elapsed().as_nanos() as u64);
+        assert_eq!(keys, gateway.keys);
+        merkle_sizes = [m1.len(), m2.len(), m3.len(), m4.len()];
 
         let pa = Ed25519Identity::generate().unwrap();
         let pa_verifier = pa.verifier();
@@ -484,6 +624,15 @@ fn joins() -> Value {
             "sensor_certificate_bytes": pq_certificates[0],
             "gateway_certificate_bytes": pq_certificates[1],
             "ns": pq_ns,
+        },
+        "garudanet_merkle": {
+            "messages": merkle_sizes,
+            "total_bytes": merkle_sizes.iter().sum::<usize>(),
+            "sensor_certificate_bytes": merkle_certificates[0],
+            "gateway_certificate_bytes": merkle_certificates[1],
+            "anchor_height": ANCHOR_HEIGHT,
+            "key_commitment_bytes": KeyCommitment::ENCODED_BYTES,
+            "ns": merkle_ns,
         },
         "classical": {
             "messages": classical_sizes,
@@ -565,9 +714,75 @@ fn key_setup() -> BTreeMap<String, Value> {
                 issue_ml_dsa_certificate(*id, DeviceRole::Sensor, 0, 10_000, identity, &authority)
             })
             .collect();
-        let pq_directory =
-            PeerDirectory::verified(certificates, 1, &BTreeSet::new(), &authority.verifier())
+        let signed_certificate_bytes: usize = certificates
+            .iter()
+            .map(|certificate| certificate.encode().unwrap().len())
+            .sum();
+        let pq_directory = PeerDirectory::verified(
+            certificates.clone(),
+            1,
+            &BTreeSet::new(),
+            &authority.verifier(),
+        )
+        .unwrap();
+
+        // The same cluster with its certificates certified in a batch of
+        // 1,024 and every sensor's generation keys committed.
+        let mut chains: BTreeMap<NodeId, CommittedMaskKeys> = (1..=members as NodeId)
+            .map(|id| {
+                (
+                    id,
+                    CommittedMaskKeys::generate(id, 1, KEY_TREE_HEIGHT).unwrap(),
+                )
+            })
+            .collect();
+        let mut merkle_certificates: Vec<_> = pq_identities
+            .iter()
+            .map(|(id, identity)| {
+                unissued_certificate(
+                    *id,
+                    DeviceRole::Sensor,
+                    0,
+                    10_000,
+                    identity,
+                    Some(chains[id].commitment()),
+                )
+            })
+            .collect();
+        let anchor = certify_in_batch(&mut merkle_certificates);
+        let merkle_certificate_bytes: usize = merkle_certificates
+            .iter()
+            .map(|certificate| certificate.encode().unwrap().len())
+            .sum();
+        let merkle_directory =
+            PeerDirectory::verified(merkle_certificates.clone(), 1, &BTreeSet::new(), &anchor)
                 .unwrap();
+        // What it costs a device to check the certificates of its cluster.
+        let directory_reps = 20;
+        let (mut signed_directory_ns, mut merkle_directory_ns) = (Vec::new(), Vec::new());
+        // The authority's verifying key is decoded once, outside the timer,
+        // as the anchor is at hand outside it.
+        let authority_verifier = authority.verifier();
+        for _ in 0..directory_reps {
+            let start = Instant::now();
+            PeerDirectory::verified(
+                certificates.iter().cloned(),
+                1,
+                &BTreeSet::new(),
+                &authority_verifier,
+            )
+            .unwrap();
+            signed_directory_ns.push(start.elapsed().as_nanos() as u64);
+            let start = Instant::now();
+            PeerDirectory::verified(
+                merkle_certificates.iter().cloned(),
+                1,
+                &BTreeSet::new(),
+                &anchor,
+            )
+            .unwrap();
+            merkle_directory_ns.push(start.elapsed().as_nanos() as u64);
+        }
         let identities: BTreeMap<NodeId, Ed25519Identity> = (1..=members as NodeId)
             .map(|id| (id, Ed25519Identity::generate().unwrap()))
             .collect();
@@ -579,16 +794,33 @@ fn key_setup() -> BTreeMap<String, Value> {
         )
         .unwrap();
 
-        let (mut pq_ns, mut classical_ns) = (Vec::new(), Vec::new());
-        let (mut pq_bytes, mut classical_bytes) = (None, None);
+        let (mut pq_ns, mut classical_ns, mut committed_ns) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut pq_bytes, mut classical_bytes, mut committed_bytes) = (None, None, None);
         let mut pairs = 0;
-        for _ in 0..reps {
+        for rep in 0..reps {
             let start = Instant::now();
             let (roots, bytes) =
                 establish_pairwise_roots(1, 1, &pq_directory, &pq_identities).unwrap();
             pq_ns.push(start.elapsed().as_nanos() as u64);
             pairs = roots.values().map(|r| r.peers().len()).sum::<usize>() / 2;
             pq_bytes = Some(bytes);
+            // Every repetition is the next generation: a finished one has
+            // destroyed its key.
+            let start = Instant::now();
+            let (roots, bytes) = establish_pairwise_roots_committed(
+                1,
+                1 + rep as u32,
+                &merkle_directory,
+                &pq_identities,
+                &mut chains,
+            )
+            .unwrap();
+            committed_ns.push(start.elapsed().as_nanos() as u64);
+            assert_eq!(
+                roots.values().map(|r| r.peers().len()).sum::<usize>() / 2,
+                pairs
+            );
+            committed_bytes = Some(bytes);
             let start = Instant::now();
             let (roots, bytes) = establish_classical_roots(1, 1, &directory, &identities).unwrap();
             classical_ns.push(start.elapsed().as_nanos() as u64);
@@ -599,6 +831,7 @@ fn key_setup() -> BTreeMap<String, Value> {
             classical_bytes = Some(bytes);
         }
         let (pq, classical) = (pq_bytes.unwrap(), classical_bytes.unwrap());
+        let committed = committed_bytes.unwrap();
         out.insert(
             members.to_string(),
             json!({
@@ -608,6 +841,20 @@ fn key_setup() -> BTreeMap<String, Value> {
                     "confirmations": pq.confirmations,
                     "uplink_bytes": pq.uplink(), "downlink_bytes": pq.downlink(members),
                     "ns": pq_ns,
+                    "certificate_bytes": signed_certificate_bytes,
+                    "directory_verify_ns": signed_directory_ns,
+                },
+                "garudanet_committed": {
+                    "adverts": committed.adverts, "bundles": committed.bundles,
+                    "deliveries": committed.deliveries,
+                    "confirmations": committed.confirmations,
+                    "uplink_bytes": committed.uplink(),
+                    "downlink_bytes": committed.downlink(members),
+                    "ns": committed_ns,
+                    "certificate_bytes": merkle_certificate_bytes,
+                    "directory_verify_ns": merkle_directory_ns,
+                    "anchor_height": ANCHOR_HEIGHT,
+                    "key_tree_height": KEY_TREE_HEIGHT,
                 },
                 "classical": {
                     "adverts": classical.adverts, "confirmations": classical.confirmations,
@@ -738,7 +985,7 @@ fn epochs() -> BTreeMap<String, Value> {
 
 fn main() {
     let out = json!({
-        "baseline_version": 2,
+        "baseline_version": 3,
         "dimensions": DIMENSIONS,
         "frame_overhead_bytes": FRAME_OVERHEAD_BYTES,
         "primitive_ns": primitives(),

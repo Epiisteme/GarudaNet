@@ -13,6 +13,7 @@ use crate::{
     config::ClusterConfig,
     crypto::{AeadKey, derive_key, hash},
     error::{Error, Result},
+    merkle::{COMMITMENT_LABEL, KeyCommitment},
     protocol::{AttestationSigner, AttestationVerifier},
 };
 
@@ -92,6 +93,10 @@ impl<'a> Cursor<'a> {
         Ok(self.take(len)?.to_vec())
     }
 
+    pub(crate) fn remaining(&self) -> usize {
+        self.input.len() - self.offset
+    }
+
     pub(crate) fn finish(self) -> Result<()> {
         if self.offset == self.input.len() {
             Ok(())
@@ -101,6 +106,20 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// A device's identity key, certified by the provisioning authority.
+///
+/// `pa_signature` is the authority's evidence for the certificate. It is an
+/// ML-DSA-65 signature, or, when the authority certifies its devices in a
+/// batch, the certificate's inclusion proof under the batch's
+/// [`crate::merkle::MerkleAnchor`]. Which of the two a device accepts follows
+/// from what it was provisioned with, the authority's key or an anchor, and
+/// is never negotiated.
+///
+/// A sensor's certificate may also carry `key_commitment`, which fixes the
+/// ML-KEM keys the sensor advertises in a run of mask-key generations. It
+/// is part of what the authority certifies and of the join transcript. On
+/// the wire it follows the evidence, so a certificate without one is
+/// encoded as before.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceCertificate {
     pub device_id: NodeId,
@@ -109,6 +128,7 @@ pub struct DeviceCertificate {
     pub valid_from: Epoch,
     pub valid_until: Epoch,
     pub pa_signature: Vec<u8>,
+    pub key_commitment: Option<KeyCommitment>,
 }
 
 impl DeviceCertificate {
@@ -120,6 +140,10 @@ impl DeviceCertificate {
         out.extend_from_slice(&self.valid_until.to_le_bytes());
         out.extend_from_slice(&(self.verifying_key.len() as u32).to_le_bytes());
         out.extend_from_slice(&self.verifying_key);
+        if let Some(commitment) = &self.key_commitment {
+            out.extend_from_slice(COMMITMENT_LABEL);
+            out.extend_from_slice(&commitment.encode());
+        }
         out
     }
 
@@ -135,19 +159,35 @@ impl DeviceCertificate {
         out.extend_from_slice(&self.valid_until.to_le_bytes());
         push_len16(&mut out, &self.verifying_key)?;
         push_len16(&mut out, &self.pa_signature)?;
+        if let Some(commitment) = &self.key_commitment {
+            if self.role != DeviceRole::Sensor {
+                return Err(Error::InvalidFrame);
+            }
+            out.extend_from_slice(&commitment.encode());
+        }
         Ok(out)
     }
 
     pub fn decode(input: &[u8]) -> Result<Self> {
         let mut cursor = Cursor::new(input);
-        let certificate = Self {
+        let mut certificate = Self {
             device_id: cursor.u16()?,
             role: DeviceRole::try_from(cursor.u8()?)?,
             valid_from: cursor.u32()?,
             valid_until: cursor.u32()?,
             verifying_key: cursor.len16()?,
             pa_signature: cursor.len16()?,
+            key_commitment: None,
         };
+        if cursor.remaining() != 0 {
+            // Only a sensor advertises mask keys.
+            if certificate.role != DeviceRole::Sensor {
+                return Err(Error::InvalidFrame);
+            }
+            certificate.key_commitment = Some(KeyCommitment::decode(
+                cursor.take(KeyCommitment::ENCODED_BYTES)?,
+            )?);
+        }
         cursor.finish()?;
         Ok(certificate)
     }
@@ -163,6 +203,10 @@ impl DeviceCertificate {
             || self.valid_from > epoch
             || epoch > self.valid_until
             || revoked.contains(&self.device_id)
+            || self.key_commitment.is_some_and(|commitment| {
+                self.role != DeviceRole::Sensor
+                    || !(1..=crate::merkle::MAX_HEIGHT).contains(&commitment.height)
+            })
         {
             return Err(Error::Authentication);
         }
@@ -361,6 +405,9 @@ impl JoinRequest {
     pub fn transcript_bytes(&self) -> Vec<u8> {
         let mut out = b"EPICWSN-v1/join-request".to_vec();
         out.extend_from_slice(&self.certificate.signing_bytes());
+        // The authority's evidence is framed by its length, so that what was
+        // certified and the evidence for it cannot be split in two ways.
+        out.extend_from_slice(&(self.certificate.pa_signature.len() as u32).to_le_bytes());
         out.extend_from_slice(&self.certificate.pa_signature);
         out.extend_from_slice(&(self.ephemeral_kem_public_key.len() as u32).to_le_bytes());
         out.extend_from_slice(&self.ephemeral_kem_public_key);
@@ -381,6 +428,7 @@ pub fn join_transcript_hash(
         &request.transcript_bytes(),
         kem_ciphertext,
         &aggregator_certificate.signing_bytes(),
+        &(aggregator_certificate.pa_signature.len() as u32).to_le_bytes(),
         &aggregator_certificate.pa_signature,
         &parameters.encode(),
     ])
@@ -527,6 +575,7 @@ mod tests {
             valid_from: 0,
             valid_until: 10_000,
             pa_signature: Vec::new(),
+            key_commitment: None,
         };
         cert.issue(signer);
         cert

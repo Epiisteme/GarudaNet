@@ -26,13 +26,14 @@ aggregation, an Axum/Tokio gateway, and an interactive operations console.
 | Fragmentation (§6.3) | 64-byte fragments, out-of-order reassembly, duplicate/conflict checks, object-level Ascon-Hash256 validation |
 | Framed aggregation rounds (§6, §8) | Every object of an aggregation epoch, in both directions, travels in Ascon-AEAD128 link frames of at most 97 bytes: each 64-byte fragment is authenticated on its own and bound to sender, epoch, sequence, object kind, offset and length; replay precheck before the tag, commit after; retransmission under fresh sequence numbers; the gateway accepts a deal, echo set or release only from the sensor whose link key authenticated it; sensor and gateway commit each epoch to a counter that survives a restart before they seal a frame for it |
 | Pairwise mask keys (§8) | Sensor-to-sensor ML-KEM-512 establishment of pairwise roots through the untrusted gateway: ML-DSA-signed generation keys, signed ciphertext digests, key confirmation, transcript-bound derivation, generation-key erasure |
+| Hash-based certificates and committed keys | Optional, chosen by the provisioning authority and never negotiated. The authority certifies a batch of devices in one Merkle tree over Ascon-Hash256; a device holds the 33-byte anchor and a certificate carries a 322-byte inclusion proof (at 1,024 devices) where it carried a 3,309-byte ML-DSA-65 signature, which takes the join from 17,351 to 11,377 bytes. A sensor's certificate may commit to its ML-KEM keys for a run of generations, derived from a one-way chain of seeds; its advertisement then carries a 16-byte value drawn for the attempt and a 256-byte path (at 256 generations) where it carried a 2,420-byte ML-DSA-44 signature. Host and core implementations, several anchors per device and a signed anchor for later batches. See `security/merkle-certificates.md` for what this relies on and what it gives up |
 | Secure aggregation (§8) | Double masking over 32-bit modular vectors with epoch-scoped secrets: fresh self-mask and recovery seeds every epoch, Shamir GF(2^8) sharing under pairwise AEAD keys, hash commitments to every share and secret, verified reconstruction, pairwise roster echo, single release per epoch, fail-closed threshold and complete dropout-edge enforcement, range-check and clip utilities |
 | Accumulator (§9) | Domain-separated Merkle tree, chained epoch digest, membership witnesses, adjacency-based non-membership witnesses |
 | Aggregator/GW (§10) | Epoch state machine, signed attestation, gateway membership/threshold/dimension/replay policy, Tokio/Axum JSON control plane |
 | Persistence (§10.2) | Hardware-authenticated hash-chain journal, disruption-safe A/B slots, monotonic epoch/version floors, boot recovery proofs, and verified reset key erasure |
 | Embedded core | Independent allocation-free `no_std` crate with fixed-capacity frames, replay state, TRNG health tests, opaque protected-key handles, Zephyr/RIOT adapter contracts, a complete sensor-side M1-M4 join (a 9,374-byte reassembly buffer, in-place parsers and a state machine that interoperates with the host gateway), the sensor side of mask-key establishment over a protected KEM store, and the sensor side of the aggregation rounds: the deal, mask, echo and release state machine over fixed arrays, the framed link, and a driver that turns downlink frames into uplink objects, byte-compatible with the host |
 | Revocation & rejoin | Epoch-scoped revocation list distribution, max CRL size, offline-sensor policy, make-before-break rekey wired to management message profile (ManagementPayload) |
-| Threat model | Documented in `security/threat-model.md` — assets (A1–A12), adversaries (ADV-1–ADV-6), explicit non-goals (NG-1–NG-6), and claim→assumption mapping |
+| Threat model | Documented in `security/threat-model.md` — assets (A1–A14), adversaries (ADV-1–ADV-6), explicit non-goals (NG-1–NG-6), and claim→assumption mapping |
 | Fuzz testing | Ten cargo-fuzz targets: frame open, join decode, fragment reassembly, journal recover, gateway verify, secure-aggregation and mask-key decoders with round-trip checks, the embedded join parsers with a differential reassembly check against the host, the embedded aggregation rounds checked step by step against the host sensor, the framed link with the host and core receivers checked against each other, and the embedded mask-key establishment checked against the host sensor; property test for "AEAD fail ⇒ no replay commit" |
 | Known-answer tests | NIST ACVP vectors for ML-KEM-512, ML-DSA-44, ML-DSA-65, Ascon-AEAD128, Ascon-Hash256 and Ascon-XOF128 run against the locked crate versions (`backend/tests/acvp_kat.rs`; vectors and their provenance under `backend/tests/vectors/acvp/`). This is a run of published vectors, not a validation certificate |
 | Doctoral research profile | Attested private bounds, full-vector manifests, robust private-shard aggregation, fresh-secret group ratchet, unified crash recovery, authenticated adaptive policy, canonical CBOR/CoAP protected objects, TVLA analysis and an executable 5/16/32/64-node benchmark |
@@ -122,8 +123,9 @@ failed assertion, and neither counts as a completed campaign.
 
 `backend/tests/core_join.rs` runs the embedded core's join state machine
 against the host gateway, with every object fragmented and reassembled in the
-core's fixed buffer. `backend/tests/core_mask_keys.rs` does the same for
-mask-key establishment, and `backend/tests/core_secagg.rs` for the
+core's fixed buffer, under the authority's signature and under a Merkle
+anchor. `backend/tests/core_mask_keys.rs` does the same for
+mask-key establishment, with signed and with committed generation keys, and `backend/tests/core_secagg.rs` for the
 aggregation rounds: core sensors, alone and mixed with host sensors, run
 whole epochs against the host gateway over the framed link, with dropouts,
 a misbehaving gateway, lost and reordered fragments and a sensor reset.
@@ -149,7 +151,9 @@ production-binding parameters are recorded in `security/crypto-provenance.toml`.
 `baseline/` measures GarudaNet against the classical constructions it
 replaces, in one process: the join and pairwise key establishment with X25519
 and Ed25519, and the secure aggregation protocol of Bonawitz et al. as
-published. GarudaNet has no classical suite and no fallback; the crate is a
+published. The same program measures GarudaNet's join and key establishment
+in both of their forms, with signatures and with hash-based certificates and
+committed keys. GarudaNet has no classical suite and no fallback; the crate is a
 separate workspace so that no classical primitive enters the dependency tree
 of `backend/` or `crates/garudanet-core`. See `baseline/README.md` for what
 is compared, the choices made in the baseline's favour and what the
@@ -210,7 +214,8 @@ code-size evidence.
 | Hardware RoT evidence pack | `security/hardware-rot-evidence.md` |
 | Operational limits | `security/operational-limits.md` |
 | Formal/symbolic analysis plan | `security/formal-analysis.md` |
-| Executable Tamarin models (join, adversarial policy, rekey) | `security/model/` |
+| Executable Tamarin models (join, adversarial policy, rekey, join under a Merkle anchor) | `security/model/` |
+| Hash-based certificates and committed generation keys | `security/merkle-certificates.md` |
 | Executable TLA+ lifecycle/recovery model | `security/tla/` |
 | Secure-aggregation privacy definition and proof | `security/secagg-privacy.md` |
 | TLA+ model of the echo and release rules, with mutants | `security/tla/GarudaNetSecAgg.tla` |

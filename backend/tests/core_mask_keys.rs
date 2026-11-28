@@ -23,23 +23,25 @@ use garudanet::{
     crypto::hash,
     join::{DeviceCertificate, DeviceRole},
     mask_keys::{
-        MaskKeyAdvert, MaskKeyBundle, MaskKeyConfirm, MaskKeyDelivery, MaskKeySetup,
-        PeerDirectory as HostDirectory,
+        CommittedMaskKeys, MaskKeyAdvert, MaskKeyBundle, MaskKeyConfirm, MaskKeyDelivery,
+        MaskKeySetup, PeerDirectory as HostDirectory,
     },
+    merkle::issue_merkle_certificates,
     pqc::{
         MlDsa44Identity, MlDsa44Verifier, MlDsa65Identity, MlDsa65Verifier, MlKem512GenerationKey,
         ml_kem_512_encapsulate,
     },
-    pqc_join::issue_ml_dsa_certificate,
+    pqc_join::{issue_ml_dsa_certificate, unissued_certificate},
     protocol::{Aggregator, AttestationSigner, AttestationVerifier},
     rounds::{decode_echoes, encode_echoes},
 };
 use garudanet_core::{
-    AdvertOutcome, Digest, Entropy, Error, JoinSignatures, MASK_KEY_ADVERT_BYTES,
-    MASK_KEY_CONFIRM_BYTES, MAX_MASK_KEY_DELIVERY_BYTES, ML_DSA_44_PUBLIC_KEY_BYTES,
-    ML_DSA_65_PUBLIC_KEY_BYTES, ML_KEM_512_CIPHERTEXT_BYTES, ML_KEM_512_PUBLIC_KEY_BYTES,
-    MaskKeyStore, PairwiseRoots, PeerDirectory, Result, RootTable, SensorMaskKeys, SensorSecAgg,
-    StagedRoots, VerifiedRoster, derive_pairwise_root, mask_key_bundle_len, mask_key_delivery_len,
+    AdvertOutcome, Digest, Entropy, Error, JoinSignatures, KeyCommitment, MASK_KEY_ADVERT_BYTES,
+    MASK_KEY_CONFIRM_BYTES, MASK_KEY_NONCE_BYTES, MAX_MASK_KEY_DELIVERY_BYTES,
+    ML_DSA_44_PUBLIC_KEY_BYTES, ML_DSA_65_PUBLIC_KEY_BYTES, ML_KEM_512_CIPHERTEXT_BYTES,
+    ML_KEM_512_PUBLIC_KEY_BYTES, MaskKeyStore, PairwiseRoots, PeerDirectory, Result, RootTable,
+    SensorMaskKeys, SensorSecAgg, StagedRoots, VerifiedRoster, committed_advert_len,
+    derive_pairwise_root, mask_key_bundle_len, mask_key_delivery_len,
 };
 
 const CLUSTER: u8 = 1;
@@ -53,6 +55,10 @@ struct KemStore<const M: usize> {
     key: Option<MlKem512GenerationKey>,
     attempt: u32,
     pending: BTreeMap<u16, [u8; 32]>,
+    /// The chain of a sensor whose certificate commits its generation keys,
+    /// and the path of the key last rebuilt.
+    committed: Option<CommittedMaskKeys>,
+    path: Vec<u8>,
 }
 
 impl<const M: usize> KemStore<M> {
@@ -63,6 +69,8 @@ impl<const M: usize> KemStore<M> {
             key: None,
             attempt: 0,
             pending: BTreeMap::new(),
+            committed: None,
+            path: Vec::new(),
         }
     }
 }
@@ -90,11 +98,51 @@ impl<const M: usize> MaskKeyStore for KemStore<M> {
         &mut self,
         public_key: &mut [u8; ML_KEM_512_PUBLIC_KEY_BYTES],
     ) -> Result<()> {
-        let key = MlKem512GenerationKey::generate();
+        let generation = self.generation();
+        let key = match &mut self.committed {
+            Some(chain) => {
+                let (key, path) = chain.key(generation).map_err(|_| Error::InvalidState)?;
+                self.path = path;
+                key
+            }
+            None => MlKem512GenerationKey::generate(),
+        };
         public_key.copy_from_slice(&key.public_key_bytes().map_err(|_| Error::InvalidState)?);
         self.key = Some(key);
         self.attempt += 1;
         Ok(())
+    }
+
+    fn mask_key_nonce(&mut self, nonce: &mut [u8; MASK_KEY_NONCE_BYTES]) -> Result<()> {
+        if self.committed.is_none() {
+            return Err(Error::InvalidState);
+        }
+        garudanet::crypto::os_random(nonce).map_err(|_| Error::EntropyHealth)
+    }
+
+    fn mask_key_retired(&self) -> Result<bool> {
+        Ok(self
+            .committed
+            .as_ref()
+            .is_some_and(|chain| chain.is_retired(self.generation())))
+    }
+
+    fn mask_key_path(&mut self, path: &mut [u8]) -> Result<usize> {
+        if self.committed.is_none() {
+            return Err(Error::InvalidState);
+        }
+        path.get_mut(..self.path.len())
+            .ok_or(Error::Capacity)?
+            .copy_from_slice(&self.path);
+        Ok(self.path.len())
+    }
+
+    fn retire_mask_key(&mut self) -> Result<()> {
+        let generation = self.generation();
+        match &mut self.committed {
+            Some(chain) => chain.retire(generation).map_err(|_| Error::InvalidState),
+            None => Ok(()),
+        }
     }
 
     fn mask_key_attempt(&self) -> u32 {
@@ -168,6 +216,7 @@ struct Directory {
     members: u64,
     keys: BTreeMap<u16, Vec<u8>>,
     digests: BTreeMap<u16, Digest>,
+    commitments: BTreeMap<u16, KeyCommitment>,
 }
 
 impl Directory {
@@ -176,9 +225,15 @@ impl Directory {
             members: 0,
             keys: BTreeMap::new(),
             digests: BTreeMap::new(),
+            commitments: BTreeMap::new(),
         };
         for certificate in certificates {
             let id = certificate.device_id;
+            if let Some(commitment) = &certificate.key_commitment {
+                directory
+                    .commitments
+                    .insert(id, KeyCommitment::parse(&commitment.encode()).unwrap());
+            }
             directory.members |= 1u64 << (id - 1);
             directory.keys.insert(id, certificate.verifying_key.clone());
             directory.digests.insert(
@@ -202,6 +257,9 @@ impl PeerDirectory for Directory {
     }
     fn certificate_digest(&self, node: u16) -> Result<Digest> {
         self.digests.get(&node).copied().ok_or(Error::Roster)
+    }
+    fn key_commitment(&self, node: u16) -> Result<Option<KeyCommitment>> {
+        Ok(self.commitments.get(&node).copied())
     }
 }
 
@@ -290,7 +348,55 @@ struct CoreSide<const M: usize> {
 
 enum Side<const M: usize> {
     Core(Box<CoreSide<M>>),
-    Host(Box<MaskKeySetup>),
+    Host(Box<MaskKeySetup>, Option<CommittedMaskKeys>),
+}
+
+/// Height of the key trees in the committed fixtures: eight generations,
+/// which include [`GENERATION`].
+const KEY_TREE_HEIGHT: u8 = 3;
+
+/// A cluster certified in one Merkle batch, in which the sensors `committed`
+/// selects carry a commitment to their generation keys. Returns each
+/// sensor's chain, if it has one.
+fn committed_fixture(
+    count: NodeId,
+    committed: impl Fn(NodeId) -> bool,
+) -> (Fixture, Vec<Option<CommittedMaskKeys>>) {
+    let identities: Vec<MlDsa44Identity> =
+        (0..count).map(|_| MlDsa44Identity::generate()).collect();
+    let keys: Vec<Option<CommittedMaskKeys>> = (1..=count)
+        .map(|id| {
+            committed(id).then(|| CommittedMaskKeys::generate(id, 1, KEY_TREE_HEIGHT).unwrap())
+        })
+        .collect();
+    let mut certificates: Vec<DeviceCertificate> = (1..=count)
+        .map(|id| {
+            let index = usize::from(id) - 1;
+            unissued_certificate(
+                id,
+                DeviceRole::Sensor,
+                0,
+                10_000,
+                &identities[index],
+                keys[index].as_ref().map(CommittedMaskKeys::commitment),
+            )
+        })
+        .collect();
+    let anchor = issue_merkle_certificates(7, &mut certificates).unwrap();
+    (
+        Fixture {
+            host_directory: HostDirectory::verified(
+                certificates.iter().cloned(),
+                1,
+                &BTreeSet::new(),
+                &anchor,
+            )
+            .unwrap(),
+            directory: Directory::from_certificates(&certificates),
+            identities,
+        },
+        keys,
+    )
 }
 
 /// What every sensor holds once establishment is complete.
@@ -306,12 +412,32 @@ fn establish<const M: usize>(
     count: NodeId,
     is_core: impl Fn(NodeId) -> bool,
 ) -> Vec<Rooted<M>> {
+    let keys = (0..count).map(|_| None).collect();
+    establish_with(f, count, is_core, keys)
+}
+
+/// As [`establish`], with the chain of every sensor that advertises
+/// committed keys.
+fn establish_with<const M: usize>(
+    f: &Fixture,
+    count: NodeId,
+    is_core: impl Fn(NodeId) -> bool,
+    mut keys: Vec<Option<CommittedMaskKeys>>,
+) -> Vec<Rooted<M>> {
     let mut sides: Vec<Side<M>> = Vec::new();
     let mut adverts: Vec<Vec<u8>> = Vec::new();
     for id in 1..=count {
         let identity = &f.identities[usize::from(id) - 1];
+        let chain = keys[usize::from(id) - 1].take();
+        // A committed key travels with its path, a fresh one with a
+        // signature.
+        let advert_len = match &chain {
+            Some(_) => committed_advert_len(KEY_TREE_HEIGHT),
+            None => MASK_KEY_ADVERT_BYTES,
+        };
         if is_core(id) {
             let mut store = KemStore::new(id);
+            store.committed = chain;
             let mut advert = [0u8; MASK_KEY_ADVERT_BYTES];
             let (machine, len) = SensorMaskKeys::begin(
                 &f.directory,
@@ -320,9 +446,9 @@ fn establish<const M: usize>(
                 &mut advert,
             )
             .unwrap();
-            assert_eq!(len, MASK_KEY_ADVERT_BYTES);
+            assert_eq!(len, advert_len);
             let bundle = vec![0u8; machine.bundle_len()];
-            adverts.push(advert.to_vec());
+            adverts.push(advert[..len].to_vec());
             sides.push(Side::Core(Box::new(CoreSide {
                 machine,
                 store,
@@ -330,10 +456,29 @@ fn establish<const M: usize>(
                 bundle_len: 0,
             })));
         } else {
-            let (setup, advert) =
-                MaskKeySetup::begin(id, CLUSTER, GENERATION, &f.host_directory, identity).unwrap();
-            adverts.push(advert.encode().unwrap());
-            sides.push(Side::Host(Box::new(setup)));
+            let (setup, advert, chain) = match chain {
+                Some(mut chain) => {
+                    let (setup, advert) = MaskKeySetup::begin_committed(
+                        id,
+                        CLUSTER,
+                        GENERATION,
+                        &f.host_directory,
+                        &mut chain,
+                    )
+                    .unwrap();
+                    (setup, advert, Some(chain))
+                }
+                None => {
+                    let (setup, advert) =
+                        MaskKeySetup::begin(id, CLUSTER, GENERATION, &f.host_directory, identity)
+                            .unwrap();
+                    (setup, advert, None)
+                }
+            };
+            let advert = advert.encode().unwrap();
+            assert_eq!(advert.len(), advert_len);
+            adverts.push(advert);
+            sides.push(Side::Host(Box::new(setup), chain));
         }
     }
     // The host decodes what the core wrote and writes it back unchanged.
@@ -389,7 +534,7 @@ fn establish<const M: usize>(
                     bundles.insert(id, core.bundle[..bundle_len].to_vec());
                 }
             }
-            Side::Host(setup) => {
+            Side::Host(setup, _) => {
                 setup.accept_adverts(&decoded, &f.host_directory).unwrap();
                 let bundle = setup.encapsulate(&f.host_directory, identity).unwrap();
                 if !bundle.entries.is_empty() {
@@ -427,7 +572,7 @@ fn establish<const M: usize>(
                         .unwrap();
                     confirms.push(confirm.to_vec());
                 }
-                Side::Host(setup) => {
+                Side::Host(setup, _) => {
                     let confirm = setup
                         .accept_delivery(
                             &MaskKeyDelivery::decode(&wire).unwrap(),
@@ -446,7 +591,7 @@ fn establish<const M: usize>(
                 .machine
                 .accept_confirm(confirm, &mut core.store)
                 .unwrap(),
-            Side::Host(setup) => setup.accept_confirm(&decoded).unwrap(),
+            Side::Host(setup, _) => setup.accept_confirm(&decoded).unwrap(),
         }
     }
 
@@ -462,9 +607,18 @@ fn establish<const M: usize>(
                 assert!(machine.is_complete());
                 machine.finish(&mut store).unwrap();
                 assert_eq!(store.mask_key_erased(), Ok(true));
+                if let Some(chain) = &mut store.committed {
+                    // The chain has moved on: the key cannot be rebuilt.
+                    assert!(chain.key(GENERATION).is_err());
+                }
                 Rooted::Core(Box::new(store))
             }
-            Side::Host(setup) => Rooted::Host(setup.finish().unwrap()),
+            Side::Host(setup, Some(mut chain)) => {
+                let roots = setup.finish_committed(&mut chain).unwrap();
+                assert!(chain.key(GENERATION).is_err());
+                Rooted::Host(roots)
+            }
+            Side::Host(setup, None) => Rooted::Host(setup.finish().unwrap()),
         })
         .collect()
 }
@@ -988,4 +1142,228 @@ fn establishment_fits_fixed_memory_at_the_normative_profile() {
     // The peer keys themselves are never stored: 31 keys of 800 bytes
     // would be 24,800 bytes more.
     assert!(machine + bundle + MAX_MASK_KEY_DELIVERY_BYTES + MASK_KEY_ADVERT_BYTES < 40 * 1024);
+}
+
+/// With committed generation keys no sensor signs an advertisement: each
+/// carries a 96-byte path under the commitment in the sender's certificate,
+/// which the core checks as the host does. The roots that result drive
+/// aggregation epochs, with and without dropouts.
+#[test]
+fn core_and_host_sensors_with_committed_keys_establish_and_aggregate() {
+    const N: NodeId = 5;
+    const T: usize = 3;
+    let (f, keys) = committed_fixture(N, |_| true);
+    let gateway = MlDsa65Identity::generate();
+    let rooted = establish_with::<8>(&f, N, |id| id % 2 == 1, keys);
+    let mut sensors = sensors_from(rooted, T);
+    let mut aggregator = Aggregator::new(CLUSTER, GENERATION, 1..=N, T, 2, [0; 32]).unwrap();
+    assert!(epoch(
+        &mut sensors,
+        &mut aggregator,
+        &gateway,
+        1,
+        &BTreeSet::new()
+    ));
+    assert!(epoch(
+        &mut sensors,
+        &mut aggregator,
+        &gateway,
+        2,
+        &BTreeSet::from([3, 4])
+    ));
+}
+
+/// The sender's certificate decides how its key is authenticated, so one
+/// cluster can hold both kinds of sensor, on the core and on the host.
+#[test]
+fn committed_and_signing_sensors_establish_together_on_core_and_host() {
+    const N: NodeId = 6;
+    const T: usize = 4;
+    // Sensors 1 to 3 commit their keys; odd identifiers run the core.
+    let (f, keys) = committed_fixture(N, |id| id <= 3);
+    let gateway = MlDsa65Identity::generate();
+    let rooted = establish_with::<8>(&f, N, |id| id % 2 == 1, keys);
+    let mut sensors = sensors_from(rooted, T);
+    let mut aggregator = Aggregator::new(CLUSTER, GENERATION, 1..=N, T, 2, [0; 32]).unwrap();
+    assert!(epoch(
+        &mut sensors,
+        &mut aggregator,
+        &gateway,
+        1,
+        &BTreeSet::from([2, 5])
+    ));
+}
+
+/// What the core accepts from a peer whose certificate commits its keys:
+/// the committed key of this generation with its path, and nothing else.
+#[test]
+fn the_core_accepts_a_committed_key_for_its_sensor_and_generation_only() {
+    let (f, mut keys) = committed_fixture(3, |_| true);
+    let chain_of_one = keys[0].take().unwrap();
+    let mut chain_of_two = keys[1].take().unwrap();
+    let mut chain_of_three = keys[2].take().unwrap();
+    let (chain_of_two, chain_of_three) = (&mut chain_of_two, &mut chain_of_three);
+    let commitment_of_two = chain_of_two.commitment();
+    let advert_of = |id: NodeId, generation: u32, chain: &mut CommittedMaskKeys| {
+        let (key, path) = chain.key(generation).unwrap();
+        // A value drawn for the attempt, then the path.
+        let mut evidence = vec![0x6e; MASK_KEY_NONCE_BYTES];
+        evidence.extend_from_slice(&path);
+        MaskKeyAdvert {
+            node: id,
+            cluster: CLUSTER,
+            generation: GENERATION,
+            kem_public_key: key.public_key_bytes().unwrap(),
+            signature: evidence,
+        }
+    };
+    let good = advert_of(2, GENERATION, chain_of_two);
+    let third = advert_of(3, GENERATION, chain_of_three);
+    // A key and path from another chain for the same sensor, which its
+    // certificate does not name, and the sensor's own key and path of the
+    // next generation.
+    let mut unnamed = CommittedMaskKeys::generate(2, 1, KEY_TREE_HEIGHT).unwrap();
+    let foreign = advert_of(2, GENERATION, &mut unnamed);
+    let later = advert_of(2, GENERATION + 1, chain_of_two);
+    assert!(commitment_of_two.verify(
+        2,
+        GENERATION + 1,
+        &later.kem_public_key,
+        &later.signature[MASK_KEY_NONCE_BYTES..]
+    ));
+
+    let identity = &f.identities[0];
+    let mut store = KemStore::<8>::new(1);
+    store.committed = Some(chain_of_one);
+    let mut advert = [0u8; MASK_KEY_ADVERT_BYTES];
+    let (mut machine, _) = SensorMaskKeys::<8>::begin(
+        &f.directory,
+        &mut store,
+        &mut Signatures { identity },
+        &mut advert,
+    )
+    .unwrap();
+    let mut bundle = vec![0u8; machine.bundle_len()];
+    let mut offer = |machine: &mut SensorMaskKeys<8>, advert: &MaskKeyAdvert| {
+        machine.accept_advert(
+            &advert.encode().unwrap(),
+            &f.directory,
+            &mut store,
+            &mut Signatures { identity },
+            &mut bundle,
+        )
+    };
+    // A key the sensor signs, fresh or committed.
+    let mut signed = good.clone();
+    signed.signature = f.identities[1].sign(&signed.signing_bytes());
+    assert_eq!(offer(&mut machine, &signed), Err(Error::Authentication));
+    let mut fresh = good.clone();
+    fresh.kem_public_key = MlKem512GenerationKey::generate()
+        .public_key_bytes()
+        .unwrap();
+    fresh.signature = f.identities[1].sign(&fresh.signing_bytes());
+    assert_eq!(offer(&mut machine, &fresh), Err(Error::Authentication));
+    // Its key of another generation, a key from a chain its certificate
+    // does not name, another sensor's key and path.
+    assert_eq!(offer(&mut machine, &later), Err(Error::Authentication));
+    assert_eq!(offer(&mut machine, &foreign), Err(Error::Authentication));
+    let mut borrowed = third.clone();
+    borrowed.node = 2;
+    assert_eq!(offer(&mut machine, &borrowed), Err(Error::Authentication));
+    // A changed path, a shortened one, none.
+    let mut changed = good.clone();
+    changed.signature[33] ^= 1;
+    assert_eq!(offer(&mut machine, &changed), Err(Error::Authentication));
+    let mut short = good.clone();
+    short.signature.truncate(MASK_KEY_NONCE_BYTES + 64);
+    assert_eq!(offer(&mut machine, &short), Err(Error::Authentication));
+    // The path alone, without the drawn value.
+    let mut short = good.clone();
+    short.signature.drain(..MASK_KEY_NONCE_BYTES);
+    assert_eq!(offer(&mut machine, &short), Err(Error::Authentication));
+    let mut none = good.clone();
+    none.signature.clear();
+    assert_eq!(offer(&mut machine, &none), Err(Error::Authentication));
+    // None of that consumed the peer's slot.
+    assert_eq!(offer(&mut machine, &good), Ok(AdvertOutcome::Pending));
+    assert!(matches!(
+        offer(&mut machine, &third),
+        Ok(AdvertOutcome::Complete { .. })
+    ));
+}
+
+/// A store out of step with the sensor's certificate is found before
+/// anything is sent, and leaves no key behind.
+#[test]
+fn a_core_sensor_advertises_only_the_keys_its_certificate_commits() {
+    let (f, mut keys) = committed_fixture(2, |_| true);
+    let identity = &f.identities[0];
+    let mut advert = [0u8; MASK_KEY_ADVERT_BYTES];
+    // A store that draws a fresh key, for a certificate that commits.
+    let mut store = KemStore::<8>::new(1);
+    assert_eq!(
+        SensorMaskKeys::<8>::begin(
+            &f.directory,
+            &mut store,
+            &mut Signatures { identity },
+            &mut advert
+        )
+        .err(),
+        Some(Error::InvalidState)
+    );
+    assert_eq!(store.mask_key_erased(), Ok(true));
+    // A chain the certificate does not name.
+    let mut store = KemStore::<8>::new(1);
+    store.committed = Some(CommittedMaskKeys::generate(1, 1, KEY_TREE_HEIGHT).unwrap());
+    assert_eq!(
+        SensorMaskKeys::<8>::begin(
+            &f.directory,
+            &mut store,
+            &mut Signatures { identity },
+            &mut advert
+        )
+        .err(),
+        Some(Error::InvalidState)
+    );
+    assert_eq!(store.mask_key_erased(), Ok(true));
+    // The right chain: two attempts advertise the same key, and an aborted
+    // attempt leaves the chain where it was.
+    let mut store = KemStore::<8>::new(1);
+    store.committed = keys[0].take();
+    let (mut first, len) = SensorMaskKeys::<8>::begin(
+        &f.directory,
+        &mut store,
+        &mut Signatures { identity },
+        &mut advert,
+    )
+    .unwrap();
+    assert_eq!(len, committed_advert_len(KEY_TREE_HEIGHT));
+    let first_advert = advert[..len].to_vec();
+    first.abort(&mut store).unwrap();
+    let (_, len) = SensorMaskKeys::<8>::begin(
+        &f.directory,
+        &mut store,
+        &mut Signatures { identity },
+        &mut advert,
+    )
+    .unwrap();
+    // The same key and path, and another value drawn for the attempt.
+    let drawn = 809..809 + MASK_KEY_NONCE_BYTES;
+    assert_eq!(advert[..drawn.start], first_advert[..drawn.start]);
+    assert_eq!(advert[drawn.end..len], first_advert[drawn.end..]);
+    assert_ne!(advert[drawn.clone()], first_advert[drawn]);
+    assert_eq!(store.committed.as_ref().unwrap().remaining(), 8 - 2);
+    // A sensor whose certificate does not commit still signs.
+    let (f, _) = committed_fixture(2, |_| false);
+    let mut store = KemStore::<8>::new(1);
+    let (_, len) = SensorMaskKeys::<8>::begin(
+        &f.directory,
+        &mut store,
+        &mut Signatures {
+            identity: &f.identities[0],
+        },
+        &mut advert,
+    )
+    .unwrap();
+    assert_eq!(len, MASK_KEY_ADVERT_BYTES);
 }

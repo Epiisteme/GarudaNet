@@ -18,6 +18,20 @@
 //! order, and a peer's 800-byte key is not kept: the sensor encapsulates to
 //! it at once and keeps a 32-byte digest.
 //!
+//! A sensor whose certificate carries a [`KeyCommitment`] fixed its keys for
+//! a run of generations when it was provisioned. It does not sign its
+//! advertisement: the advertisement carries the key's inclusion path under
+//! the commitment, which a peer checks with one hash per level in place of
+//! an ML-DSA-44 verification. The certificate a peer holds for the sender,
+//! through [`PeerDirectory::key_commitment`], decides which check applies,
+//! and no message can change it. The bundle is signed as before.
+//!
+//! A committed key is the same in every attempt of a generation. Its
+//! advertisement therefore carries a random value drawn for the attempt,
+//! which enters the digest of the advertised set that every bundle
+//! signature covers, so a bundle signed in an earlier attempt fails at a
+//! sensor that has begun again.
+//!
 //! `backend/tests/core_mask_keys.rs` runs this state machine against host
 //! sensors with ML-KEM-512 and ML-DSA, and then runs aggregation epochs on
 //! the roots it produces.
@@ -28,6 +42,7 @@ use zeroize::Zeroize;
 use crate::{
     DIGEST_BYTES, Digest, Error, JoinSignatures, MAX_MEMBERS, ML_DSA_44_SIGNATURE_BYTES,
     ML_KEM_512_CIPHERTEXT_BYTES, ML_KEM_512_PUBLIC_KEY_BYTES, PairwiseRoots, Result, hash,
+    merkle::KeyCommitment,
     secagg::{KDF_LABEL, MAC_LABEL, bit, contains, ct_eq, ids, valid_id, xof_keyed},
 };
 
@@ -39,7 +54,17 @@ const DIGEST_ENTRY_BYTES: usize = 2 + DIGEST_BYTES;
 const DELIVERY_FIXED_BYTES: usize = 2 + 2 + SCOPE_BYTES + ML_KEM_512_CIPHERTEXT_BYTES + 1;
 
 /// A sensor's signed generation key: node, scope, key, ML-DSA-44 signature.
+/// The largest advertisement: one that carries an inclusion path is shorter.
 pub const MASK_KEY_ADVERT_BYTES: usize = ADVERT_FIXED_BYTES + ML_DSA_44_SIGNATURE_BYTES;
+
+/// Length of the random value a committed sensor draws for every attempt.
+pub const MASK_KEY_NONCE_BYTES: usize = 16;
+
+/// Encoded length of an advertisement whose key is committed in a tree of
+/// `height`: the value drawn for the attempt and the inclusion path.
+pub const fn committed_advert_len(height: u8) -> usize {
+    ADVERT_FIXED_BYTES + MASK_KEY_NONCE_BYTES + height as usize * DIGEST_BYTES
+}
 /// Sender, recipient, scope, confirmation tag.
 pub const MASK_KEY_CONFIRM_BYTES: usize = 2 + 2 + SCOPE_BYTES + DIGEST_BYTES;
 
@@ -79,6 +104,13 @@ pub trait PeerDirectory {
     /// Ascon-Hash256 of `"EPICWSN-v1/certificate-digest"` and the member's
     /// encoded certificate.
     fn certificate_digest(&self, node: u16) -> Result<Digest>;
+    /// The commitment to generation keys in the member's verified
+    /// certificate, if it carries one. A member with a commitment is
+    /// authenticated by inclusion paths and never by a signed key, so a
+    /// directory must report every commitment: answering `None` for a
+    /// member whose certificate carries one would let that member's key be
+    /// accepted under a signature.
+    fn key_commitment(&self, node: u16) -> Result<Option<KeyCommitment>>;
 }
 
 /// Protected boundary for one mask-key generation. The ML-KEM decapsulation
@@ -92,6 +124,15 @@ pub trait PeerDirectory {
 /// every pair is confirmed and the generation key is destroyed; until then
 /// [`PairwiseRoots::peers`] of the store reports none of them, so an
 /// aggregation round cannot be started on a partial or unconfirmed set.
+///
+/// A sensor whose certificate commits its generation keys derives them from
+/// a chain of seeds inside the store: the key of a generation comes from
+/// that generation's seed, and the next seed is a one-way function of the
+/// current one. For such a store
+/// [`generate_mask_key`](Self::generate_mask_key) rebuilds the committed key
+/// of the store's generation, the same key in every attempt, and the four
+/// methods that follow it apply. Their defaults refuse, so a store that does
+/// not implement them cannot serve a committed sensor.
 pub trait MaskKeyStore: PairwiseRoots {
     /// Generates the generation's ML-KEM-512 key pair and exports the
     /// public key. Every call starts a new attempt.
@@ -99,6 +140,18 @@ pub trait MaskKeyStore: PairwiseRoots {
         &mut self,
         public_key: &mut [u8; ML_KEM_512_PUBLIC_KEY_BYTES],
     ) -> Result<()>;
+
+    /// Fills `nonce` from the health-tested random source. A committed
+    /// sensor draws one for every attempt.
+    fn mask_key_nonce(&mut self, _nonce: &mut [u8; MASK_KEY_NONCE_BYTES]) -> Result<()> {
+        Err(Error::InvalidState)
+    }
+
+    /// Writes the inclusion path of the current generation key under the
+    /// commitment in this sensor's certificate and returns its length.
+    fn mask_key_path(&mut self, _path: &mut [u8]) -> Result<usize> {
+        Err(Error::InvalidState)
+    }
 
     /// The number of generation keys this store has generated. It changes
     /// with every [`generate_mask_key`](Self::generate_mask_key), so a
@@ -143,6 +196,22 @@ pub trait MaskKeyStore: PairwiseRoots {
     /// Destroys the generation key and every pending secret.
     fn erase_mask_key(&mut self) -> Result<()>;
     fn mask_key_erased(&self) -> Result<bool>;
+
+    /// Makes the erased key of the store's generation impossible to
+    /// rebuild: the chain seed of that generation is replaced by its
+    /// successor. A call for a generation that is already retired must
+    /// change nothing. [`SensorMaskKeys::finish`] calls it for a committed
+    /// sensor after the key is erased and before the roots are committed,
+    /// and calls it again if `finish` is repeated.
+    fn retire_mask_key(&mut self) -> Result<()> {
+        Err(Error::InvalidState)
+    }
+
+    /// Whether the key of the store's generation can no longer be rebuilt.
+    /// `finish` commits no root of a committed sensor until this holds.
+    fn mask_key_retired(&self) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// Staged roots of a software [`MaskKeyStore`], for up to `M` member
@@ -284,7 +353,9 @@ pub enum AdvertOutcome {
 /// being completed is fatal for the generation. Every later call returns
 /// [`Error::InvalidState`] until [`abort`](Self::abort), which destroys the
 /// generation key and the staged roots; the cluster then runs the
-/// generation again. The state machine holds no secret, so dropping it
+/// generation again, a sensor with committed keys with the same key, or
+/// moves to the next one if a committed sensor has already retired this
+/// one. The state machine holds no secret, so dropping it
 /// leaks nothing; a device that resets mid-establishment finds no committed
 /// root, and the next [`begin`](Self::begin) discards what was staged.
 pub struct SensorMaskKeys<const M: usize> {
@@ -306,6 +377,8 @@ pub struct SensorMaskKeys<const M: usize> {
     rooted: u64,
     /// Recipient and ciphertext digest of each bundle entry, as signed.
     signed_digests: [[u8; DIGEST_ENTRY_BYTES]; M],
+    /// This sensor's certificate commits its generation keys.
+    committed: bool,
     /// Finished or aborted.
     closed: bool,
     /// Completion failed part-way; only `abort` is accepted.
@@ -341,7 +414,8 @@ impl<const M: usize> SensorMaskKeys<M> {
     }
 
     /// Generates this sensor's generation key inside the store and writes
-    /// its signed advertisement into `advert`. Returns the state machine and
+    /// its advertisement into `advert`: signed, or, if this sensor's
+    /// certificate commits its keys, with the key's inclusion path. Returns the state machine and
     /// the advertisement's length. The store must belong to this sensor,
     /// cluster and generation and must hold no root yet.
     pub fn begin<D, K, S>(
@@ -373,6 +447,7 @@ impl<const M: usize> SensorMaskKeys<M> {
         let cluster = store.cluster();
         let generation = store.generation();
         let scope = scope(cluster, generation);
+        let commitment = directory.key_commitment(id)?;
         // What an interrupted attempt left staged is not a root.
         store.discard_staged_roots()?;
         let mut public_key = [0u8; ML_KEM_512_PUBLIC_KEY_BYTES];
@@ -388,17 +463,37 @@ impl<const M: usize> SensorMaskKeys<M> {
         advert[..2].copy_from_slice(&id.to_le_bytes());
         advert[2..7].copy_from_slice(&scope);
         advert[7..7 + ML_KEM_512_PUBLIC_KEY_BYTES].copy_from_slice(&public_key);
-        let signed = signatures.sign(
-            &[
-                ADVERT_LABEL,
-                &scope,
-                &id.to_le_bytes(),
-                &(ML_KEM_512_PUBLIC_KEY_BYTES as u32).to_le_bytes(),
-                &public_key,
-            ],
-            &mut advert[ADVERT_FIXED_BYTES..],
-        );
-        let signature_len = match signed {
+        let mut nonce = [0u8; MASK_KEY_NONCE_BYTES];
+        let path_at = ADVERT_FIXED_BYTES + MASK_KEY_NONCE_BYTES;
+        let authenticated = match commitment {
+            // The key is one this sensor committed to: the advertisement
+            // carries a value drawn for this attempt and the key's path,
+            // which is checked here as a peer will check it, so that a
+            // store out of step with the certificate is found before
+            // anything is sent.
+            Some(commitment) => store
+                .mask_key_nonce(&mut nonce)
+                .and_then(|()| store.mask_key_path(&mut advert[path_at..]))
+                .and_then(|len| {
+                    let path = advert[path_at..].get(..len).ok_or(Error::Capacity)?;
+                    if commitment.verify(id, generation, &public_key, path) {
+                        Ok(MASK_KEY_NONCE_BYTES + len)
+                    } else {
+                        Err(Error::InvalidState)
+                    }
+                }),
+            None => signatures.sign(
+                &[
+                    ADVERT_LABEL,
+                    &scope,
+                    &id.to_le_bytes(),
+                    &(ML_KEM_512_PUBLIC_KEY_BYTES as u32).to_le_bytes(),
+                    &public_key,
+                ],
+                &mut advert[ADVERT_FIXED_BYTES..],
+            ),
+        };
+        let signature_len = match authenticated {
             Ok(len) if len <= ML_DSA_44_SIGNATURE_BYTES => len,
             other => {
                 store.erase_mask_key()?;
@@ -410,6 +505,12 @@ impl<const M: usize> SensorMaskKeys<M> {
         };
         advert[ADVERT_FIXED_BYTES - 2..ADVERT_FIXED_BYTES]
             .copy_from_slice(&(signature_len as u16).to_le_bytes());
+        let drawn: &[u8] = if commitment.is_some() {
+            advert[ADVERT_FIXED_BYTES..path_at].copy_from_slice(&nonce);
+            &nonce
+        } else {
+            &[]
+        };
         Ok((
             Self {
                 id,
@@ -417,7 +518,8 @@ impl<const M: usize> SensorMaskKeys<M> {
                 generation,
                 attempt,
                 members,
-                own_key_hash: hash(&[PUBLIC_LABEL, &public_key]),
+                own_key_hash: hash(&[PUBLIC_LABEL, &public_key, drawn]),
+                committed: commitment.is_some(),
                 key_hashes: [[0; DIGEST_BYTES]; M],
                 advertised: 0,
                 advert_digest: None,
@@ -519,7 +621,19 @@ impl<const M: usize> SensorMaskKeys<M> {
             [7..7 + ML_KEM_512_PUBLIC_KEY_BYTES]
             .try_into()
             .map_err(|_| Error::Malformed)?;
-        let key_hash = hash(&[PUBLIC_LABEL, public_key]);
+        // What the digest of the advertised set holds for the sender: its
+        // key and, for a committed key, the value it drew for the attempt.
+        // That value is not authenticated here. It takes effect through the
+        // digest, which every bundle signature covers.
+        let commitment = directory.key_commitment(node)?;
+        let evidence = &advert[ADVERT_FIXED_BYTES..];
+        let (drawn, path) = match commitment {
+            Some(_) => evidence
+                .split_at_checked(MASK_KEY_NONCE_BYTES)
+                .ok_or(Error::Authentication)?,
+            None => (&[][..], evidence),
+        };
+        let key_hash = hash(&[PUBLIC_LABEL, public_key, drawn]);
         if node == self.id {
             // A relay that broadcasts every advertisement also returns this
             // sensor's own, at any time. It is harmless if unmodified.
@@ -535,19 +649,27 @@ impl<const M: usize> SensorMaskKeys<M> {
         if contains(self.advertised, node) {
             return Err(Error::Duplicate);
         }
-        signatures
-            .verify(
-                directory.verifying_key(node)?,
-                &[
-                    ADVERT_LABEL,
-                    &scope,
-                    &node.to_le_bytes(),
-                    &(ML_KEM_512_PUBLIC_KEY_BYTES as u32).to_le_bytes(),
-                    public_key,
-                ],
-                &advert[ADVERT_FIXED_BYTES..],
-            )
-            .map_err(|_| Error::Authentication)?;
+        // The sender's certificate says how its key is authenticated.
+        match commitment {
+            Some(commitment) => {
+                if !commitment.verify(node, self.generation, public_key, path) {
+                    return Err(Error::Authentication);
+                }
+            }
+            None => signatures
+                .verify(
+                    directory.verifying_key(node)?,
+                    &[
+                        ADVERT_LABEL,
+                        &scope,
+                        &node.to_le_bytes(),
+                        &(ML_KEM_512_PUBLIC_KEY_BYTES as u32).to_le_bytes(),
+                        public_key,
+                    ],
+                    path,
+                )
+                .map_err(|_| Error::Authentication)?,
+        }
         if node > self.id {
             let rank = (self.higher() & (bit(node) - 1)).count_ones() as usize;
             let entry = BUNDLE_HEADER_BYTES + rank * BUNDLE_ENTRY_BYTES;
@@ -759,11 +881,16 @@ impl<const M: usize> SensorMaskKeys<M> {
     }
 
     /// Completes establishment: requires [`is_complete`](Self::is_complete),
-    /// destroys the generation key, checks that it is gone, and only then
+    /// destroys the generation key, checks that it is gone, for a committed
+    /// sensor has the store retire it and checks that too, and only then
     /// commits the staged roots, which the store exposes for aggregation
     /// from here on, and checks that the store now holds a root for every
-    /// peer and no other. If erasure or the commit fails nothing is
-    /// exposed, and `finish` may be called again or the generation aborted.
+    /// peer and no other. If erasure, retirement or the commit fails nothing
+    /// is exposed, and `finish` may be called again or the generation
+    /// aborted. For a committed sensor a failure after the key was retired
+    /// leaves one way forward: `finish` again. Its key for this generation
+    /// is gone, so after an abort it takes part again from the next
+    /// generation.
     pub fn finish<K: MaskKeyStore>(&mut self, store: &mut K) -> Result<()> {
         self.check_store(store)?;
         if !self.is_complete() {
@@ -772,6 +899,12 @@ impl<const M: usize> SensorMaskKeys<M> {
         store.erase_mask_key()?;
         if !store.mask_key_erased()? {
             return Err(Error::KeyErasure);
+        }
+        if self.committed {
+            store.retire_mask_key()?;
+            if !store.mask_key_retired()? {
+                return Err(Error::KeyErasure);
+            }
         }
         store.commit_roots()?;
         if store.peers() != self.members & !bit(self.id) {
@@ -844,6 +977,51 @@ pub(crate) mod test_support {
         pub fail_stage_for: Option<u16>,
         /// Fault injection: the next derivation from a staged root fails.
         pub fail_derive_once: bool,
+        /// Fault injection: retiring the generation key fails.
+        pub fail_retire: bool,
+        /// Fault injection: retiring reports success and does nothing.
+        pub retire_is_void: bool,
+        /// How often the generation key was retired, and whether at any of
+        /// those times the key was still present or a root already
+        /// committed.
+        pub retired: u32,
+        pub retired_too_early: bool,
+        pub retired_too_late: bool,
+        /// The sensor's keys are committed: one key per generation, the
+        /// same in every attempt, until it is retired.
+        pub committed: bool,
+        pub generation_retired: bool,
+        nonces: u8,
+    }
+
+    /// The committed toy key of `node` for `generation`.
+    pub fn toy_committed_secret(node: u16, generation: u32) -> [u8; 32] {
+        hash(&[
+            b"toy-committed",
+            &node.to_le_bytes(),
+            &generation.to_le_bytes(),
+        ])
+    }
+
+    /// The sibling of every committed toy key: its tree has height one and
+    /// holds the key of one generation and a void leaf.
+    pub fn toy_sibling() -> Digest {
+        hash(&[b"EPICWSN-v1/merkle-void"])
+    }
+
+    /// The commitment of `node` to its toy key for `generation` alone.
+    pub fn toy_commitment(node: u16, generation: u32) -> KeyCommitment {
+        let leaf = crate::merkle_leaf(&[
+            b"EPICWSN-v1/mask-key-leaf",
+            &node.to_le_bytes(),
+            &generation.to_le_bytes(),
+            &public_of(&toy_committed_secret(node, generation)),
+        ]);
+        KeyCommitment {
+            first_generation: generation,
+            height: 1,
+            root: crate::merkle_root_from_path(&leaf, 0, &toy_sibling()).unwrap(),
+        }
     }
 
     fn public_of(secret: &[u8; 32]) -> [u8; ML_KEM_512_PUBLIC_KEY_BYTES] {
@@ -866,6 +1044,14 @@ pub(crate) mod test_support {
                 fail_generate: false,
                 fail_stage_for: None,
                 fail_derive_once: false,
+                fail_retire: false,
+                retire_is_void: false,
+                retired: 0,
+                retired_too_early: false,
+                retired_too_late: false,
+                committed: false,
+                generation_retired: false,
+                nonces: 0,
             }
         }
     }
@@ -893,12 +1079,19 @@ pub(crate) mod test_support {
             &mut self,
             public_key: &mut [u8; ML_KEM_512_PUBLIC_KEY_BYTES],
         ) -> Result<()> {
-            let secret = hash(&[
-                b"toy-secret",
-                &[self.seed],
-                &self.generation().to_le_bytes(),
-                &self.attempt.to_le_bytes(),
-            ]);
+            let secret = if self.committed {
+                if self.generation_retired {
+                    return Err(Error::InvalidState);
+                }
+                toy_committed_secret(self.node(), self.generation())
+            } else {
+                hash(&[
+                    b"toy-secret",
+                    &[self.seed],
+                    &self.generation().to_le_bytes(),
+                    &self.attempt.to_le_bytes(),
+                ])
+            };
             *public_key = public_of(&secret);
             self.secret = Some(secret);
             self.attempt += 1;
@@ -992,6 +1185,47 @@ pub(crate) mod test_support {
         fn mask_key_erased(&self) -> Result<bool> {
             Ok(self.secret.is_none())
         }
+
+        fn mask_key_nonce(&mut self, nonce: &mut [u8; MASK_KEY_NONCE_BYTES]) -> Result<()> {
+            if !self.committed {
+                return Err(Error::InvalidState);
+            }
+            self.nonces += 1;
+            nonce.copy_from_slice(
+                &hash(&[b"toy-nonce", &[self.seed, self.nonces]])[..MASK_KEY_NONCE_BYTES],
+            );
+            Ok(())
+        }
+
+        fn mask_key_path(&mut self, path: &mut [u8]) -> Result<usize> {
+            if !self.committed {
+                return Err(Error::InvalidState);
+            }
+            path.get_mut(..DIGEST_BYTES)
+                .ok_or(Error::Capacity)?
+                .copy_from_slice(&toy_sibling());
+            Ok(DIGEST_BYTES)
+        }
+
+        fn retire_mask_key(&mut self) -> Result<()> {
+            if !self.committed {
+                return Err(Error::InvalidState);
+            }
+            self.retired += 1;
+            self.retired_too_early |= self.secret.is_some();
+            self.retired_too_late |= self.table.peers() != 0;
+            if self.fail_retire {
+                return Err(Error::Storage);
+            }
+            if !self.retire_is_void {
+                self.generation_retired = true;
+            }
+            Ok(())
+        }
+
+        fn mask_key_retired(&self) -> Result<bool> {
+            Ok(self.generation_retired)
+        }
     }
 
     /// Directory in which every member's verifying key is one byte, its
@@ -999,6 +1233,10 @@ pub(crate) mod test_support {
     pub struct ToyDirectory {
         pub members: u64,
         pub keys: [[u8; 1]; MAX_MEMBERS],
+        /// Members whose certificate commits their keys, and the generation
+        /// the commitments are for.
+        pub committed: u64,
+        pub generation: u32,
     }
 
     impl ToyDirectory {
@@ -1006,6 +1244,8 @@ pub(crate) mod test_support {
             Self {
                 members: (1u64 << count) - 1,
                 keys: core::array::from_fn(|index| [index as u8 + 1]),
+                committed: 0,
+                generation: 1,
             }
         }
     }
@@ -1023,6 +1263,9 @@ pub(crate) mod test_support {
         }
         fn certificate_digest(&self, node: u16) -> Result<Digest> {
             Ok(hash(&[b"toy-certificate", &node.to_le_bytes()]))
+        }
+        fn key_commitment(&self, node: u16) -> Result<Option<KeyCommitment>> {
+            Ok(contains(self.committed, node).then(|| toy_commitment(node, self.generation)))
         }
     }
 
@@ -1085,23 +1328,61 @@ mod tests {
         signers: [ToySigner; N],
         sensors: [SensorMaskKeys<8>; N],
         adverts: [[u8; ADVERT]; N],
+        /// The advertisement of a sensor with committed keys, which is
+        /// longer than a toy-signed one, and the length of each sensor's.
+        committed_adverts: [[u8; COMMITTED_ADVERT]; N],
+        advert_lens: [usize; N],
         bundles: [[u8; BUNDLE]; N],
         bundle_lens: [usize; N],
     }
 
     fn begin(generation: u32) -> Net {
-        let directory = ToyDirectory::new(N as u16);
-        let mut stores: [ToyStore<8>; N] =
-            core::array::from_fn(|i| ToyStore::new(1, generation, i as u16 + 1));
+        begin_with(generation, 0)
+    }
+
+    const COMMITTED_ADVERT: usize = committed_advert_len(1);
+
+    /// A copy of the advertisement of sensor `index + 1`, signed or
+    /// committed, and its length.
+    fn advert_of(net: &Net, index: usize) -> ([u8; COMMITTED_ADVERT], usize) {
+        let mut out = [0u8; COMMITTED_ADVERT];
+        let len = net.advert_lens[index];
+        if len == ADVERT {
+            out[..len].copy_from_slice(&net.adverts[index]);
+        } else {
+            out.copy_from_slice(&net.committed_adverts[index]);
+        }
+        (out, len)
+    }
+
+    /// As [`begin`], with the certificates of the sensors in `committed`
+    /// committing their keys.
+    fn begin_with(generation: u32, committed: u64) -> Net {
+        let mut directory = ToyDirectory::new(N as u16);
+        directory.committed = committed;
+        directory.generation = generation;
+        let mut stores: [ToyStore<8>; N] = core::array::from_fn(|i| {
+            let mut store = ToyStore::new(1, generation, i as u16 + 1);
+            store.committed = contains(committed, i as u16 + 1);
+            store
+        });
         let mut signers: [ToySigner; N] = core::array::from_fn(|i| ToySigner(i as u8 + 1, None));
         let mut adverts = [[0u8; ADVERT]; N];
+        let mut committed_adverts = [[0u8; COMMITTED_ADVERT]; N];
+        let mut advert_lens = [0usize; N];
         let sensors = core::array::from_fn(|i| {
             let mut out = [0u8; MASK_KEY_ADVERT_BYTES];
             let (sensor, len) =
                 SensorMaskKeys::begin(&directory, &mut stores[i], &mut signers[i], &mut out)
                     .unwrap();
-            assert_eq!(len, ADVERT);
-            adverts[i].copy_from_slice(&out[..len]);
+            if contains(committed, i as u16 + 1) {
+                assert_eq!(len, COMMITTED_ADVERT);
+                committed_adverts[i].copy_from_slice(&out[..len]);
+            } else {
+                assert_eq!(len, ADVERT);
+                adverts[i].copy_from_slice(&out[..len]);
+            }
+            advert_lens[i] = len;
             sensor
         });
         Net {
@@ -1110,6 +1391,8 @@ mod tests {
             signers,
             sensors,
             adverts,
+            committed_adverts,
+            advert_lens,
             bundles: [[0; BUNDLE]; N],
             bundle_lens: [0; N],
         }
@@ -1120,9 +1403,10 @@ mod tests {
         for i in 0..N {
             let mut outcome = AdvertOutcome::Pending;
             for j in (0..N).rev() {
+                let (advert, len) = advert_of(net, j);
                 let accepted = net.sensors[i]
                     .accept_advert(
-                        &net.adverts[j],
+                        &advert[..len],
                         &net.directory,
                         &mut net.stores[i],
                         &mut net.signers[i],
@@ -1874,6 +2158,207 @@ mod tests {
         );
         assert_eq!(net.stores[2].peers(), 0);
         net.sensors[2].abort(&mut net.stores[2]).unwrap();
+    }
+
+    /// For a committed sensor `finish` has the store retire the generation
+    /// key after the key is erased and before any root is committed, and
+    /// commits nothing until the store reports the key retired. If retiring
+    /// fails nothing is exposed and `finish` can be called again. `abort`
+    /// does not retire, and a sensor that signs fresh keys is never asked
+    /// to.
+    #[test]
+    fn finish_retires_a_committed_key_between_erasing_it_and_committing_the_roots() {
+        // Sensors 2 and 3 commit their keys; 1 and 4 sign.
+        let mut net = begin_with(1, 0b0110);
+        establish_all_but_finish(&mut net);
+        net.stores[1].fail_retire = true;
+        assert_eq!(
+            net.sensors[1].finish(&mut net.stores[1]),
+            Err(Error::Storage)
+        );
+        assert_eq!(net.stores[1].peers(), 0, "no root without a retired key");
+        assert_eq!(net.stores[1].mask_key_erased(), Ok(true));
+        assert_eq!(net.stores[1].retired, 1);
+        // A store that says it retired the key and did not.
+        net.stores[1].fail_retire = false;
+        net.stores[1].retire_is_void = true;
+        assert_eq!(
+            net.sensors[1].finish(&mut net.stores[1]),
+            Err(Error::KeyErasure)
+        );
+        assert_eq!(net.stores[1].peers(), 0);
+        net.stores[1].retire_is_void = false;
+        net.sensors[1].finish(&mut net.stores[1]).unwrap();
+        assert_eq!(net.stores[1].peers(), 0b1101);
+        assert_eq!(net.stores[1].retired, 3);
+        assert!(!net.stores[1].retired_too_early && !net.stores[1].retired_too_late);
+        assert_eq!(net.stores[1].mask_key_retired(), Ok(true));
+
+        // An aborted committed sensor keeps its key for another attempt.
+        net.sensors[2].abort(&mut net.stores[2]).unwrap();
+        assert_eq!(net.stores[2].retired, 0);
+        assert_eq!(net.stores[2].mask_key_retired(), Ok(false));
+        // A signing sensor finishes without any retirement.
+        net.sensors[0].finish(&mut net.stores[0]).unwrap();
+        assert_eq!(net.stores[0].retired, 0);
+        assert_eq!(net.stores[0].peers(), 0b1110);
+    }
+
+    /// A committed sensor's advertisement carries a value drawn for the
+    /// attempt and a path, and a peer accepts the committed key only: a
+    /// signed key, another generation's commitment or a changed path are
+    /// refused. A store that cannot serve a committed sensor leaves no key.
+    #[test]
+    fn a_committed_key_is_advertised_and_accepted_by_its_path() {
+        let mut net = begin_with(1, 0b0110);
+        let len = net.advert_lens[1];
+        assert_eq!(
+            len,
+            ADVERT_FIXED_BYTES + MASK_KEY_NONCE_BYTES + DIGEST_BYTES
+        );
+        let good = net.committed_adverts[1];
+        let mut bundle = [0u8; BUNDLE];
+        let mut offer = |net: &mut Net, advert: &[u8]| {
+            net.sensors[0].accept_advert(
+                advert,
+                &net.directory,
+                &mut net.stores[0],
+                &mut net.signers[0],
+                &mut bundle,
+            )
+        };
+        // Every byte of the path matters; the drawn value is not checked
+        // here and takes effect through the digest.
+        for at in ADVERT_FIXED_BYTES + MASK_KEY_NONCE_BYTES..len {
+            let mut changed = good;
+            changed[at] ^= 1;
+            assert_eq!(
+                offer(&mut net, &changed[..len]),
+                Err(Error::Authentication),
+                "byte {at}"
+            );
+        }
+        // No path, and no room for the drawn value.
+        let mut short = good;
+        short[ADVERT_FIXED_BYTES - 2..ADVERT_FIXED_BYTES]
+            .copy_from_slice(&(MASK_KEY_NONCE_BYTES as u16).to_le_bytes());
+        assert_eq!(
+            offer(
+                &mut net,
+                &short[..ADVERT_FIXED_BYTES + MASK_KEY_NONCE_BYTES]
+            ),
+            Err(Error::Authentication)
+        );
+        short[ADVERT_FIXED_BYTES - 2..ADVERT_FIXED_BYTES].copy_from_slice(&3u16.to_le_bytes());
+        assert_eq!(
+            offer(&mut net, &short[..ADVERT_FIXED_BYTES + 3]),
+            Err(Error::Authentication)
+        );
+        // The same key under the sensor's signature.
+        let mut signed = [0u8; ADVERT];
+        signed[..ADVERT_FIXED_BYTES].copy_from_slice(&good[..ADVERT_FIXED_BYTES]);
+        let signature_len = ToySigner(2, None)
+            .sign(
+                &[
+                    ADVERT_LABEL,
+                    &good[2..7],
+                    &2u16.to_le_bytes(),
+                    &(ML_KEM_512_PUBLIC_KEY_BYTES as u32).to_le_bytes(),
+                    &good[7..7 + ML_KEM_512_PUBLIC_KEY_BYTES],
+                ],
+                &mut signed[ADVERT_FIXED_BYTES..],
+            )
+            .unwrap();
+        signed[ADVERT_FIXED_BYTES - 2..ADVERT_FIXED_BYTES]
+            .copy_from_slice(&(signature_len as u16).to_le_bytes());
+        assert_eq!(
+            offer(&mut net, &signed[..ADVERT_FIXED_BYTES + signature_len]),
+            Err(Error::Authentication)
+        );
+        // The directory is what decides: for a commitment to another
+        // generation the genuine advertisement fails as well.
+        net.directory.generation = 2;
+        assert_eq!(offer(&mut net, &good[..len]), Err(Error::Authentication));
+        net.directory.generation = 1;
+        assert_eq!(offer(&mut net, &good[..len]), Ok(AdvertOutcome::Pending));
+
+        // A second attempt advertises the same key with another drawn value.
+        let mut again = [0u8; MASK_KEY_ADVERT_BYTES];
+        net.sensors[1].abort(&mut net.stores[1]).unwrap();
+        let (_, again_len) = SensorMaskKeys::<8>::begin(
+            &net.directory,
+            &mut net.stores[1],
+            &mut net.signers[1],
+            &mut again,
+        )
+        .unwrap();
+        assert_eq!(again_len, len);
+        let key = 7..7 + ML_KEM_512_PUBLIC_KEY_BYTES;
+        let drawn = ADVERT_FIXED_BYTES..ADVERT_FIXED_BYTES + MASK_KEY_NONCE_BYTES;
+        assert_eq!(again[key.clone()], good[key]);
+        assert_ne!(again[drawn.clone()], good[drawn]);
+
+        // A store that does not hold committed keys, for a certificate that
+        // commits: nothing is advertised and no key is left.
+        let mut store = ToyStore::<8>::new(1, 1, 3);
+        let mut out = [0u8; MASK_KEY_ADVERT_BYTES];
+        assert_eq!(
+            SensorMaskKeys::<8>::begin(&net.directory, &mut store, &mut net.signers[2], &mut out)
+                .err(),
+            Some(Error::InvalidState)
+        );
+        assert_eq!(store.mask_key_erased(), Ok(true));
+    }
+
+    /// A bundle signed in an earlier attempt is refused by a committed
+    /// sensor that has begun again, although its own key is the same: the
+    /// value it drew for the new attempt is in the digest the signature
+    /// must cover.
+    #[test]
+    fn a_committed_sensor_refuses_a_bundle_of_an_earlier_attempt() {
+        let mut net = begin_with(1, 0b1111);
+        advertise(&mut net);
+        let (old_delivery, old_len) = delivery(&net, 0, N - 1);
+        // The highest sensor abandons the attempt and begins again. Every
+        // other advertisement is replayed to it unchanged.
+        net.sensors[N - 1].abort(&mut net.stores[N - 1]).unwrap();
+        let mut out = [0u8; MASK_KEY_ADVERT_BYTES];
+        let (mut sensor, _) = SensorMaskKeys::<8>::begin(
+            &net.directory,
+            &mut net.stores[N - 1],
+            &mut net.signers[N - 1],
+            &mut out,
+        )
+        .unwrap();
+        let mut bundle = [0u8; BUNDLE];
+        for j in 0..N - 1 {
+            let (advert, len) = advert_of(&net, j);
+            sensor
+                .accept_advert(
+                    &advert[..len],
+                    &net.directory,
+                    &mut net.stores[N - 1],
+                    &mut net.signers[N - 1],
+                    &mut bundle,
+                )
+                .unwrap();
+        }
+        let mut confirm = [0u8; MASK_KEY_CONFIRM_BYTES];
+        assert_eq!(
+            sensor.accept_delivery(
+                &old_delivery[..old_len],
+                &net.directory,
+                &mut net.stores[N - 1],
+                &mut net.signers[N - 1],
+                &mut confirm,
+            ),
+            Err(Error::Authentication)
+        );
+        assert!(!sensor.is_complete());
+        assert_eq!(
+            sensor.finish(&mut net.stores[N - 1]),
+            Err(Error::InvalidState)
+        );
     }
 
     #[test]

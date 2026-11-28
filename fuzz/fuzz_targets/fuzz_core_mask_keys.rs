@@ -179,6 +179,10 @@ impl PeerDirectory for Directory {
     fn certificate_digest(&self, node: u16) -> Result<Digest> {
         self.digests.get(&node).copied().ok_or(Error::Roster)
     }
+    /// The certificates of this harness carry no key commitment.
+    fn key_commitment(&self, _node: u16) -> Result<Option<garudanet_core::KeyCommitment>> {
+        Ok(None)
+    }
 }
 
 struct Signatures<'a>(&'a MlDsa44Identity);

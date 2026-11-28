@@ -21,6 +21,7 @@ use crate::{
     ML_DSA_44_PUBLIC_KEY_BYTES, ML_DSA_44_SIGNATURE_BYTES, ML_DSA_65_PUBLIC_KEY_BYTES,
     ML_DSA_65_SIGNATURE_BYTES, ML_KEM_512_CIPHERTEXT_BYTES, ML_KEM_512_PUBLIC_KEY_BYTES,
     NONCE_BYTES, ProtectedKemStore, Result, UPLINK, decapsulate_derive_and_erase,
+    merkle::{COMMITMENT_LABEL, KEY_COMMITMENT_BYTES, KeyCommitment, MerkleAnchor},
 };
 
 pub const SUITE_ML_KEM_512_ML_DSA_44_ASCON: u8 = 0x01;
@@ -41,9 +42,10 @@ pub const AEAD_TAG_BYTES: usize = 16;
 const FINISHED: &[u8] = b"EPICWSN-v1/finished";
 const ROSTER_CONFIRMED: &[u8] = b"EPICWSN-v1/roster-confirmed";
 
-/// M1: certificate, ephemeral ML-KEM public key, nonce, suite.
+/// M1: certificate, which may carry a key commitment, ephemeral ML-KEM
+/// public key, nonce, suite.
 pub const MAX_JOIN_REQUEST_BYTES: usize =
-    4 + SENSOR_CERTIFICATE_BYTES + 2 + ML_KEM_512_PUBLIC_KEY_BYTES + 32 + 1;
+    4 + SENSOR_CERTIFICATE_BYTES + KEY_COMMITMENT_BYTES + 2 + ML_KEM_512_PUBLIC_KEY_BYTES + 32 + 1;
 /// M2: ML-KEM ciphertext, gateway certificate, parameters, ML-DSA-65
 /// transcript signature. This is the largest object a sensor must hold.
 pub const MAX_JOIN_RESPONSE_BYTES: usize = 2
@@ -256,6 +258,10 @@ impl<'a> Reader<'a> {
         self.take(len)
     }
 
+    fn remaining(&self) -> usize {
+        self.input.len() - self.offset
+    }
+
     fn finish(self) -> Result<()> {
         if self.offset == self.input.len() {
             Ok(())
@@ -263,6 +269,20 @@ impl<'a> Reader<'a> {
             Err(Error::Malformed)
         }
     }
+}
+
+/// What a device was provisioned with to judge a certificate. It is
+/// configuration, never negotiated: a device given an anchor accepts
+/// inclusion proofs and nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Authority<'a> {
+    /// The provisioning authority's ML-DSA-65 verifying key. A certificate
+    /// carries the authority's signature.
+    MlDsa(&'a [u8]),
+    /// The anchors of the batches the authority certified and this device
+    /// accepts. A certificate carries its inclusion proof under one of
+    /// them.
+    Merkle(&'a [MerkleAnchor]),
 }
 
 /// ML-DSA operations a join needs. Implementations bind them to pqm4, a
@@ -278,7 +298,10 @@ pub trait JoinSignatures {
     fn sign(&mut self, message: &[&[u8]], output: &mut [u8]) -> Result<usize>;
 }
 
-/// Borrowed view of an encoded device certificate.
+/// Borrowed view of an encoded device certificate. `pa_signature` is the
+/// authority's evidence: an ML-DSA-65 signature or an inclusion proof,
+/// according to the [`Authority`] the device holds. A sensor's certificate
+/// may end with a commitment to its generation keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CertificateView<'a> {
     pub device_id: u16,
@@ -287,27 +310,58 @@ pub struct CertificateView<'a> {
     pub valid_until: u32,
     pub verifying_key: &'a [u8],
     pub pa_signature: &'a [u8],
+    pub key_commitment: Option<KeyCommitment>,
+    /// The encoded commitment, or nothing.
+    commitment_bytes: &'a [u8],
 }
 
 impl<'a> CertificateView<'a> {
     pub fn parse(input: &'a [u8]) -> Result<Self> {
-        if input.len() > MAX_CERTIFICATE_BYTES {
+        // The largest certificate, and a commitment if it is a sensor's.
+        if input.len() > MAX_CERTIFICATE_BYTES + KEY_COMMITMENT_BYTES {
             return Err(Error::Capacity);
         }
         let mut reader = Reader::new(input);
-        let certificate = Self {
+        let mut certificate = Self {
             device_id: reader.u16()?,
             role: reader.u8()?,
             valid_from: reader.u32()?,
             valid_until: reader.u32()?,
             verifying_key: reader.len16()?,
             pa_signature: reader.len16()?,
+            key_commitment: None,
+            commitment_bytes: &[],
         };
-        reader.finish()?;
         if !(ROLE_SENSOR..=ROLE_GATEWAY).contains(&certificate.role) {
             return Err(Error::Malformed);
         }
+        if reader.remaining() != 0 {
+            // Only a sensor advertises mask keys.
+            if certificate.role != ROLE_SENSOR {
+                return Err(Error::Malformed);
+            }
+            certificate.commitment_bytes = reader.take(KEY_COMMITMENT_BYTES)?;
+            certificate.key_commitment = Some(KeyCommitment::parse(certificate.commitment_bytes)?);
+        }
+        reader.finish()?;
         Ok(certificate)
+    }
+
+    /// What the authority certified, as ordered parts: the label, the fixed
+    /// fields, the key and, if there is one, the labelled commitment.
+    fn certified_parts(&self, header: &'a [u8; 15]) -> [&'a [u8]; 5] {
+        let label: &[u8] = if self.commitment_bytes.is_empty() {
+            &[]
+        } else {
+            COMMITMENT_LABEL
+        };
+        [
+            CERTIFICATE_LABEL,
+            header,
+            self.verifying_key,
+            label,
+            self.commitment_bytes,
+        ]
     }
 
     /// The fixed-width fields the provisioning authority signs, in order.
@@ -321,14 +375,14 @@ impl<'a> CertificateView<'a> {
         out
     }
 
-    /// Role, validity window, revocation and authority signature, in the
-    /// order the host applies them.
+    /// Role, validity window, revocation and the authority's evidence, in
+    /// the order the host applies them.
     pub fn verify(
         &self,
         expected_role: u8,
         epoch: u32,
         revoked: &[u16],
-        authority_key: &[u8],
+        authority: &Authority<'_>,
         signatures: &mut impl JoinSignatures,
     ) -> Result<()> {
         if self.role != expected_role
@@ -338,13 +392,23 @@ impl<'a> CertificateView<'a> {
         {
             return Err(Error::Authentication);
         }
-        signatures
-            .verify(
-                authority_key,
-                &[CERTIFICATE_LABEL, &self.signed_header(), self.verifying_key],
-                self.pa_signature,
-            )
-            .map_err(|_| Error::Authentication)
+        let header = self.signed_header();
+        let certified = self.certified_parts(&header);
+        match authority {
+            Authority::MlDsa(key) => signatures
+                .verify(key, &certified, self.pa_signature)
+                .map_err(|_| Error::Authentication),
+            Authority::Merkle(anchors) => {
+                if anchors
+                    .iter()
+                    .any(|anchor| anchor.verify(&certified, self.pa_signature).is_ok())
+                {
+                    Ok(())
+                } else {
+                    Err(Error::Authentication)
+                }
+            }
+        }
     }
 }
 
@@ -436,12 +500,13 @@ fn confirm_nonce(cluster: u8, sensor: u16, direction: u8) -> [u8; NONCE_BYTES] {
 }
 
 /// What a sensor trusts when it judges a gateway: the current epoch, the
-/// revocation list in force, and the provisioning authority's public key.
+/// revocation list in force, and the provisioning authority's key or the
+/// anchor of its batch.
 #[derive(Debug, Clone, Copy)]
 pub struct JoinTrust<'a> {
     pub epoch: u32,
     pub revoked: &'a [u16],
-    pub authority_key: &'a [u8],
+    pub authority: Authority<'a>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -541,21 +606,34 @@ impl<'c> SensorJoin<'c> {
 
     fn transcript_hash(&self, response: &JoinResponseView<'_>) -> Digest {
         let gateway = &response.gateway_certificate;
+        let own_header = self.certificate.signed_header();
+        let gateway_header = gateway.signed_header();
+        let own = self.certificate.certified_parts(&own_header);
+        let theirs = gateway.certified_parts(&gateway_header);
         hash(&[
             TRANSCRIPT_LABEL,
             REQUEST_LABEL,
-            CERTIFICATE_LABEL,
-            &self.certificate.signed_header(),
-            self.certificate.verifying_key,
+            own[0],
+            own[1],
+            own[2],
+            own[3],
+            own[4],
+            // The authority's evidence is framed by its length, so that what
+            // was certified and the evidence for it cannot be split in two
+            // ways.
+            &(self.certificate.pa_signature.len() as u32).to_le_bytes(),
             self.certificate.pa_signature,
             &(ML_KEM_512_PUBLIC_KEY_BYTES as u32).to_le_bytes(),
             &self.public_key,
             &self.nonce,
             &[self.suite],
             response.kem_ciphertext,
-            CERTIFICATE_LABEL,
-            &gateway.signed_header(),
-            gateway.verifying_key,
+            theirs[0],
+            theirs[1],
+            theirs[2],
+            theirs[3],
+            theirs[4],
+            &(gateway.pa_signature.len() as u32).to_le_bytes(),
             gateway.pa_signature,
             response.parameters_bytes,
         ])
@@ -583,7 +661,7 @@ impl<'c> SensorJoin<'c> {
             ROLE_GATEWAY,
             trust.epoch,
             trust.revoked,
-            trust.authority_key,
+            &trust.authority,
             signatures,
         )?;
         let transcript = self.transcript_hash(&response);
@@ -748,7 +826,7 @@ mod tests {
     fn join_objects_fit_the_fixed_buffers() {
         assert_eq!(MAX_CERTIFICATE_BYTES, 5_276);
         assert_eq!(SENSOR_CERTIFICATE_BYTES, 4_636);
-        assert_eq!(MAX_JOIN_REQUEST_BYTES, 5_475);
+        assert_eq!(MAX_JOIN_REQUEST_BYTES, 5_512);
         assert_eq!(MAX_JOIN_RESPONSE_BYTES, 9_374);
         assert_eq!(MAX_JOIN_CONFIRMATION_BYTES, 2_459);
         assert_eq!(JOIN_ROSTER_ACK_BYTES, 43);
