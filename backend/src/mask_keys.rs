@@ -44,7 +44,7 @@ use crate::{
     crypto::{ct_eq, hash, kdf, mac, os_random},
     error::{Error, Result},
     join::{Cursor, DeviceCertificate, DeviceRole, derive_pairwise_seed, push_len16},
-    merkle::{KeyCommitment, MerkleTree},
+    merkle::{KeyCommitment, MerkleAnchor, MerkleTree, certificate_leaf, subtree_root},
     pqc::{
         ML_KEM_512_CIPHERTEXT_BYTES, ML_KEM_512_PUBLIC_KEY_BYTES, MlKem512GenerationKey,
         ml_kem_512_encapsulate,
@@ -121,12 +121,92 @@ impl PeerDirectory {
         verifier_from_certificate(self.certificate(node)?)
     }
 
+    /// What the establishment transcript holds for a member: a digest of
+    /// what the authority certified. The authority's evidence is left out,
+    /// so sensors that hold a peer's certificate with a signature, a whole
+    /// proof, a cluster proof or none derive one digest.
     fn certificate_digest(&self, node: NodeId) -> Result<Digest> {
         Ok(hash(&[
             b"EPICWSN-v1/certificate-digest",
-            &self.certificate(node)?.encode()?,
+            &self.certificate(node)?.signing_bytes(),
         ]))
     }
+
+    /// The directory of a cluster whose certificates fill one aligned
+    /// subtree of a batch, given whole. `leaves` are the leaves of that
+    /// subtree in order, void ones after the last omitted: a sensor's
+    /// certificate, or the bare leaf digest of a device that is not a
+    /// member, such as the gateway or a revoked sensor. The subtree's root
+    /// is recomputed and must be the cluster's anchor, so no certificate
+    /// needs a proof; a certificate's own evidence is not looked at. Every
+    /// certificate given must be an unrevoked sensor's within its validity,
+    /// with an identifier in `1..=64`; a sensor that is expired or revoked
+    /// is given as a bare leaf, like the gateway.
+    ///
+    /// The roster is the certificates given, as it is for
+    /// [`verified`](Self::verified): whoever supplies the leaves decides
+    /// which members appear, and cannot make a device appear that the
+    /// authority did not certify in this cluster. `cluster` must be an
+    /// anchor obtained from [`MerkleAnchor::cluster_anchor`] or provisioned:
+    /// a bare leaf is taken as given, and it is the anchor's height that
+    /// keeps an interior node from standing in for leaves.
+    pub fn verified_cluster(
+        leaves: impl IntoIterator<Item = ClusterLeaf>,
+        epoch: Epoch,
+        revoked: &BTreeSet<NodeId>,
+        cluster: &MerkleAnchor,
+    ) -> Result<Self> {
+        // No more leaves than the subtree has, checked before any is kept.
+        let capacity = 1usize << cluster.height.min(crate::merkle::MAX_HEIGHT);
+        let leaves: Vec<ClusterLeaf> = leaves.into_iter().take(capacity + 1).collect();
+        if leaves.len() > capacity {
+            return Err(Error::Authentication);
+        }
+        let digests: Vec<Digest> = leaves
+            .iter()
+            .map(|leaf| match leaf {
+                ClusterLeaf::Certificate(certificate) => certificate_leaf(certificate),
+                ClusterLeaf::Other(digest) => *digest,
+            })
+            .collect();
+        if subtree_root(cluster.height, &digests).map_err(|_| Error::Authentication)?
+            != cluster.root
+        {
+            return Err(Error::Authentication);
+        }
+        let mut verified = BTreeMap::new();
+        for leaf in leaves {
+            let ClusterLeaf::Certificate(certificate) = leaf else {
+                continue;
+            };
+            certificate.check_policy(DeviceRole::Sensor, epoch, revoked)?;
+            if !(1..=MAX_MEMBER_ID).contains(&certificate.device_id) {
+                return Err(Error::InvalidConfig("member ids must be 1..=64"));
+            }
+            if verified
+                .insert(certificate.device_id, certificate)
+                .is_some()
+            {
+                return Err(Error::DuplicateId);
+            }
+        }
+        if verified.len() < 2 {
+            return Err(Error::InvalidConfig("mask keys need at least two sensors"));
+        }
+        Ok(Self {
+            certificates: verified,
+        })
+    }
+}
+
+/// One leaf of a cluster's subtree, as [`PeerDirectory::verified_cluster`]
+/// takes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClusterLeaf {
+    /// A member's certificate. Its evidence may be empty.
+    Certificate(DeviceCertificate),
+    /// The leaf digest of a device that is not a member of the roster.
+    Other(Digest),
 }
 
 /// A sensor's ML-KEM-512 keys for `2^height` consecutive mask-key
@@ -1132,7 +1212,7 @@ mod tests {
     use super::*;
     use crate::{
         aggregation::{OsEntropy, SecAggNode, SecretKind, SurvivorRoster, unmask},
-        merkle::issue_merkle_certificates,
+        merkle::{cluster_proof, issue_clustered_certificates, issue_merkle_certificates},
         pqc::{MlDsa44Identity, MlDsa65Identity},
         pqc_join::{issue_ml_dsa_certificate, unissued_certificate},
         shamir::Share,
@@ -2318,5 +2398,331 @@ mod tests {
         let exhausted = CommittedMaskKeys::resume(5, 100, 3, 8, seed, &leaves).unwrap();
         assert_eq!(exhausted.remaining(), 0);
         assert!(exhausted.is_retired(107));
+    }
+
+    /// Two clusters of one batch, each in its own subtree of height three:
+    /// four sensors and their gateway, the sensors with committed keys.
+    struct Clustered {
+        identities: BTreeMap<NodeId, MlDsa44Identity>,
+        keys: BTreeMap<NodeId, CommittedMaskKeys>,
+        /// The first cluster: sensors 1 to 4, then the gateway.
+        first: Vec<DeviceCertificate>,
+        second: Vec<DeviceCertificate>,
+        batch: MerkleAnchor,
+        cluster: MerkleAnchor,
+    }
+
+    fn clustered() -> Clustered {
+        let identities: BTreeMap<NodeId, MlDsa44Identity> = (1..=8)
+            .map(|id| (id, MlDsa44Identity::generate()))
+            .collect();
+        let keys: BTreeMap<NodeId, CommittedMaskKeys> = (1..=4)
+            .map(|id| (id, CommittedMaskKeys::generate(id, 1, 3).unwrap()))
+            .collect();
+        let sensor = |id: NodeId| {
+            unissued_certificate(
+                id,
+                DeviceRole::Sensor,
+                0,
+                100,
+                &identities[&id],
+                keys.get(&id).map(CommittedMaskKeys::commitment),
+            )
+        };
+        let gateway = |id: NodeId| {
+            unissued_certificate(
+                id,
+                DeviceRole::Gateway,
+                0,
+                100,
+                &MlDsa65Identity::generate(),
+                None,
+            )
+        };
+        let mut clusters = vec![
+            (1..=4)
+                .map(sensor)
+                .chain([gateway(100)])
+                .collect::<Vec<_>>(),
+            (5..=8)
+                .map(sensor)
+                .chain([gateway(101)])
+                .collect::<Vec<_>>(),
+        ];
+        let batch = issue_clustered_certificates(5, 3, &mut clusters).unwrap();
+        let own = &clusters[0][0];
+        let cluster = batch
+            .cluster_anchor(&own.signing_bytes(), &own.pa_signature, 3)
+            .unwrap();
+        let second = clusters.pop().unwrap();
+        let first = clusters.pop().unwrap();
+        Clustered {
+            identities,
+            keys,
+            first,
+            second,
+            batch,
+            cluster,
+        }
+    }
+
+    /// The leaves of the first cluster as a sensor is given them: its
+    /// sensors' certificates without any evidence, and the gateway's leaf.
+    fn whole(c: &Clustered) -> Vec<ClusterLeaf> {
+        c.first
+            .iter()
+            .map(|certificate| {
+                if certificate.role == DeviceRole::Sensor {
+                    let mut bare = certificate.clone();
+                    bare.pa_signature.clear();
+                    ClusterLeaf::Certificate(bare)
+                } else {
+                    ClusterLeaf::Other(certificate_leaf(certificate))
+                }
+            })
+            .collect()
+    }
+
+    /// A sensor given every leaf of its cluster recomputes the cluster's
+    /// root and needs no proof for any certificate. Roots are then
+    /// established on that directory.
+    #[test]
+    fn a_cluster_given_whole_needs_no_proofs() {
+        let mut c = clustered();
+        let directory =
+            PeerDirectory::verified_cluster(whole(&c), 1, &BTreeSet::new(), &c.cluster).unwrap();
+        assert_eq!(directory.members(), BTreeSet::from([1, 2, 3, 4]));
+        let identities: BTreeMap<NodeId, MlDsa44Identity> = std::mem::take(&mut c.identities)
+            .into_iter()
+            .filter(|(id, _)| *id <= 4)
+            .collect();
+        let (roots, _) =
+            establish_pairwise_roots_committed(1, 1, &directory, &identities, &mut c.keys).unwrap();
+        assert_pairs_agree(&roots);
+        // The anchor of the batch is not the cluster's, nor is the other
+        // cluster's.
+        let other = &c.second[0];
+        let other_anchor = c
+            .batch
+            .cluster_anchor(&other.signing_bytes(), &other.pa_signature, 3)
+            .unwrap();
+        for anchor in [&c.batch, &other_anchor] {
+            assert_eq!(
+                PeerDirectory::verified_cluster(whole(&c), 1, &BTreeSet::new(), anchor).err(),
+                Some(Error::Authentication)
+            );
+        }
+    }
+
+    #[test]
+    fn a_cluster_given_whole_must_be_given_exactly() {
+        let c = clustered();
+        let check = |leaves: Vec<ClusterLeaf>, revoked: &BTreeSet<NodeId>| {
+            PeerDirectory::verified_cluster(leaves, 1, revoked, &c.cluster)
+                .map(|directory| directory.members())
+        };
+        let none = BTreeSet::new();
+        let good = whole(&c);
+        assert_eq!(check(good.clone(), &none).unwrap().len(), 4);
+        // A leaf left out, two exchanged, one added, a changed certificate,
+        // a sensor of the other cluster in a member's place.
+        let mut missing = good.clone();
+        missing.remove(1);
+        let mut exchanged = good.clone();
+        exchanged.swap(0, 1);
+        let mut longer = good.clone();
+        longer.push(ClusterLeaf::Other([0; 32]));
+        let mut changed = good.clone();
+        if let ClusterLeaf::Certificate(certificate) = &mut changed[2] {
+            certificate.valid_until += 1;
+        }
+        let mut foreign = good.clone();
+        foreign[3] = ClusterLeaf::Certificate(c.second[0].clone());
+        let mut uncommitted = good.clone();
+        if let ClusterLeaf::Certificate(certificate) = &mut uncommitted[0] {
+            certificate.key_commitment = None;
+        }
+        for leaves in [missing, exchanged, longer, changed, foreign, uncommitted] {
+            assert_eq!(check(leaves, &none).err(), Some(Error::Authentication));
+        }
+        assert!(check(Vec::new(), &none).is_err());
+        // The gateway is a leaf of the cluster and not a member: given as a
+        // certificate it is refused for its role.
+        let mut with_gateway = good.clone();
+        with_gateway[4] = ClusterLeaf::Certificate(c.first[4].clone());
+        assert_eq!(
+            check(with_gateway, &none).err(),
+            Some(Error::Authentication)
+        );
+        // A revoked sensor is refused as a certificate and may be given as
+        // a bare leaf, which leaves it out of the roster.
+        let revoked = BTreeSet::from([2]);
+        assert_eq!(
+            check(good.clone(), &revoked).err(),
+            Some(Error::Authentication)
+        );
+        let mut without = good.clone();
+        without[1] = ClusterLeaf::Other(certificate_leaf(&c.first[1]));
+        assert_eq!(check(without, &revoked).unwrap(), BTreeSet::from([1, 3, 4]));
+        // A sensor outside its validity is refused as a certificate, at an
+        // epoch before it and at one after it, and may be given bare.
+        for epoch in [0u32, 101] {
+            let mut timed = c.first.clone();
+            let mut clusters = vec![timed.clone(), c.second.clone()];
+            clusters[0][1].valid_from = 1;
+            let batch = issue_clustered_certificates(5, 3, &mut clusters).unwrap();
+            timed.clone_from(&clusters[0]);
+            let anchor = batch
+                .cluster_anchor(&timed[0].signing_bytes(), &timed[0].pa_signature, 3)
+                .unwrap();
+            let leaves = |bare: bool| -> Vec<ClusterLeaf> {
+                timed
+                    .iter()
+                    .enumerate()
+                    .map(|(index, certificate)| {
+                        let outside = epoch == 101 || index == 1;
+                        if certificate.role != DeviceRole::Sensor || (bare && outside) {
+                            ClusterLeaf::Other(certificate_leaf(certificate))
+                        } else {
+                            ClusterLeaf::Certificate(certificate.clone())
+                        }
+                    })
+                    .collect()
+            };
+            assert_eq!(
+                PeerDirectory::verified_cluster(leaves(false), epoch, &none, &anchor).err(),
+                Some(Error::Authentication),
+                "epoch {epoch}"
+            );
+            if epoch == 0 {
+                let roster = PeerDirectory::verified_cluster(leaves(true), epoch, &none, &anchor)
+                    .unwrap()
+                    .members();
+                assert_eq!(roster, BTreeSet::from([1, 3, 4]));
+            }
+        }
+        // A certified sensor whose identifier is not a member identifier.
+        let mut wide = c.first.clone();
+        wide[3].device_id = 70;
+        let mut clusters = vec![wide, c.second.clone()];
+        let batch = issue_clustered_certificates(5, 3, &mut clusters).unwrap();
+        let anchor = batch
+            .cluster_anchor(
+                &clusters[0][0].signing_bytes(),
+                &clusters[0][0].pa_signature,
+                3,
+            )
+            .unwrap();
+        let leaves: Vec<ClusterLeaf> = clusters[0]
+            .iter()
+            .map(|certificate| match certificate.role {
+                DeviceRole::Sensor => ClusterLeaf::Certificate(certificate.clone()),
+                _ => ClusterLeaf::Other(certificate_leaf(certificate)),
+            })
+            .collect();
+        assert!(matches!(
+            PeerDirectory::verified_cluster(leaves, 1, &none, &anchor),
+            Err(Error::InvalidConfig(_))
+        ));
+        // More leaves than the subtree has.
+        let mut flood = good.clone();
+        flood.resize(9, ClusterLeaf::Other([0; 32]));
+        assert_eq!(check(flood, &none).err(), Some(Error::Authentication));
+        // A roster needs two sensors.
+        let lone: Vec<ClusterLeaf> = good
+            .iter()
+            .enumerate()
+            .map(|(index, leaf)| match leaf {
+                ClusterLeaf::Certificate(certificate) if index > 0 => {
+                    ClusterLeaf::Other(certificate_leaf(certificate))
+                }
+                other => other.clone(),
+            })
+            .collect();
+        assert!(matches!(check(lone, &none), Err(Error::InvalidConfig(_))));
+    }
+
+    /// The transcript holds a digest of what was certified and not of the
+    /// evidence, so a sensor that holds its peers' certificates with whole
+    /// proofs, one that holds them with cluster proofs, one that was given
+    /// the cluster whole and one that holds them under an authority's
+    /// signature establish the same roots.
+    #[test]
+    fn sensors_that_hold_certificates_in_different_forms_agree() {
+        let mut c = clustered();
+        let sensors = || {
+            c.first
+                .iter()
+                .filter(|x| x.role == DeviceRole::Sensor)
+                .cloned()
+        };
+        let none = BTreeSet::new();
+        let whole_proofs = PeerDirectory::verified(sensors(), 1, &none, &c.batch).unwrap();
+        let cluster_proofs = PeerDirectory::verified(
+            sensors().map(|mut certificate| {
+                certificate.pa_signature = cluster_proof(&certificate.pa_signature, 3).unwrap();
+                certificate
+            }),
+            1,
+            &none,
+            &c.cluster,
+        )
+        .unwrap();
+        let no_proofs = PeerDirectory::verified_cluster(whole(&c), 1, &none, &c.cluster).unwrap();
+        // And one that holds the same certificates under the signature of
+        // an authority.
+        let authority = MlDsa65Identity::generate();
+        let signed = PeerDirectory::verified(
+            sensors().map(|mut certificate| {
+                certificate.issue(&authority);
+                certificate
+            }),
+            1,
+            &none,
+            &authority.verifier(),
+        )
+        .unwrap();
+        let directories = [&whole_proofs, &cluster_proofs, &no_proofs, &signed];
+        let mut setups = Vec::new();
+        let mut adverts = Vec::new();
+        for (index, directory) in directories.iter().enumerate() {
+            let id = index as NodeId + 1;
+            let (setup, advert) =
+                MaskKeySetup::begin_committed(id, 1, 1, directory, c.keys.get_mut(&id).unwrap())
+                    .unwrap();
+            setups.push(setup);
+            adverts.push(advert);
+        }
+        let mut deliveries = Vec::new();
+        for (index, directory) in directories.iter().enumerate() {
+            setups[index].accept_adverts(&adverts, directory).unwrap();
+            let bundle = setups[index]
+                .encapsulate(directory, &c.identities[&(index as NodeId + 1)])
+                .unwrap();
+            deliveries.extend(bundle.deliveries());
+        }
+        for delivery in deliveries {
+            let recipient = usize::from(delivery.recipient) - 1;
+            let confirm = setups[recipient]
+                .accept_delivery(&delivery, directories[recipient])
+                .unwrap();
+            setups[usize::from(confirm.recipient) - 1]
+                .accept_confirm(&confirm)
+                .unwrap();
+        }
+        let roots: BTreeMap<NodeId, PairwiseRoots> = setups
+            .into_iter()
+            .enumerate()
+            .map(|(index, setup)| {
+                let id = index as NodeId + 1;
+                (
+                    id,
+                    setup
+                        .finish_committed(c.keys.get_mut(&id).unwrap())
+                        .unwrap(),
+                )
+            })
+            .collect();
+        assert_pairs_agree(&roots);
     }
 }

@@ -238,10 +238,11 @@ impl Directory {
             directory.keys.insert(id, certificate.verifying_key.clone());
             directory.digests.insert(
                 id,
-                hash(&[
-                    b"EPICWSN-v1/certificate-digest",
-                    &certificate.encode().unwrap(),
-                ]),
+                // The core's own digest of the encoded certificate, which
+                // the host must derive from what was certified.
+                garudanet_core::CertificateView::parse(&certificate.encode().unwrap())
+                    .unwrap()
+                    .digest(),
             );
         }
         directory

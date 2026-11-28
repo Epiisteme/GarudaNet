@@ -96,6 +96,11 @@ times what a device spends checking the certificates of its cluster, what a
 sensor spends once computing its committed keys, and what it spends
 computing a path from its stored leaves.
 
+`garudanet-baseline --cluster` measures a batch laid out by cluster apart
+and in seconds: the join under the cluster's anchor against the join under
+the batch's, and the bytes and checking time of a 32-sensor cluster's
+certificates in four forms.
+
 What these measurements leave out: a sensor with committed keys generates
 each key twice, once when it computes its commitment and once when the
 generation comes, and only the second is inside the establishment timer;

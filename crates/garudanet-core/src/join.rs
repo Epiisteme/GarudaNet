@@ -68,6 +68,7 @@ const BITMAP_WORDS: usize = 4;
 pub const MAX_OBJECT_BUFFER_BYTES: usize = BITMAP_WORDS * 64 * FRAGMENT_BYTES;
 
 const CERTIFICATE_LABEL: &[u8] = b"EPICWSN-v1/device-certificate";
+const CERTIFICATE_DIGEST_LABEL: &[u8] = b"EPICWSN-v1/certificate-digest";
 const REQUEST_LABEL: &[u8] = b"EPICWSN-v1/join-request";
 const TRANSCRIPT_LABEL: &[u8] = b"EPICWSN-v1/join-transcript";
 const CONFIRMATION_LABEL: &[u8] = b"EPICWSN-v1/join-confirmation";
@@ -375,6 +376,66 @@ impl<'a> CertificateView<'a> {
         out
     }
 
+    /// Role, validity window and revocation: everything
+    /// [`verify`](Self::verify) checks apart from the authority's evidence.
+    /// It authenticates nothing. It is for a certificate whose certification
+    /// was established another way: a device given every leaf of its
+    /// cluster pushes each certificate's [`leaf`](Self::leaf), and the bare
+    /// leaf of every device that is not a member, into a
+    /// [`crate::SubtreeRoot`], requires the result to be the root of its
+    /// cluster anchor, and applies this check to each certificate it takes
+    /// into its roster. The host does the same in
+    /// `PeerDirectory::verified_cluster`.
+    pub fn check_policy(&self, expected_role: u8, epoch: u32, revoked: &[u16]) -> Result<()> {
+        if self.role != expected_role
+            || self.valid_from > epoch
+            || epoch > self.valid_until
+            || revoked.contains(&self.device_id)
+        {
+            return Err(Error::Authentication);
+        }
+        Ok(())
+    }
+
+    /// The leaf of this certificate in a batch's tree: the leaf digest of
+    /// what the authority certified.
+    pub fn leaf(&self) -> Digest {
+        let header = self.signed_header();
+        crate::merkle_leaf(&self.certified_parts(&header))
+    }
+
+    /// What a pairwise key-establishment transcript holds for this
+    /// certificate ([`crate::PeerDirectory::certificate_digest`]): a digest
+    /// of what the authority certified, without the evidence.
+    pub fn digest(&self) -> Digest {
+        let header = self.signed_header();
+        let parts = self.certified_parts(&header);
+        hash(&[
+            CERTIFICATE_DIGEST_LABEL,
+            parts[0],
+            parts[1],
+            parts[2],
+            parts[3],
+            parts[4],
+        ])
+    }
+
+    /// The anchor of the cluster this certificate belongs to, in a batch
+    /// laid out by cluster: the aligned subtree of `cluster_height` that
+    /// holds it. The certificate's proof under `anchor` is verified first.
+    pub fn cluster_anchor(
+        &self,
+        anchor: &MerkleAnchor,
+        cluster_height: u8,
+    ) -> Result<MerkleAnchor> {
+        let header = self.signed_header();
+        anchor.cluster_anchor(
+            &self.certified_parts(&header),
+            self.pa_signature,
+            cluster_height,
+        )
+    }
+
     /// Role, validity window, revocation and the authority's evidence, in
     /// the order the host applies them.
     pub fn verify(
@@ -385,13 +446,7 @@ impl<'a> CertificateView<'a> {
         authority: &Authority<'_>,
         signatures: &mut impl JoinSignatures,
     ) -> Result<()> {
-        if self.role != expected_role
-            || self.valid_from > epoch
-            || epoch > self.valid_until
-            || revoked.contains(&self.device_id)
-        {
-            return Err(Error::Authentication);
-        }
+        self.check_policy(expected_role, epoch, revoked)?;
         let header = self.signed_header();
         let certified = self.certified_parts(&header);
         match authority {

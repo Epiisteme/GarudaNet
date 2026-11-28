@@ -199,6 +199,24 @@ impl DeviceCertificate {
         revoked: &BTreeSet<NodeId>,
         pa: &impl AttestationVerifier,
     ) -> Result<()> {
+        self.check_policy(expected_role, epoch, revoked)?;
+        if !pa.verify(&self.signing_bytes(), &self.pa_signature) {
+            return Err(Error::Authentication);
+        }
+        Ok(())
+    }
+
+    /// Role, validity window, revocation and the shape of a commitment:
+    /// everything [`verify`](Self::verify) checks apart from the authority's
+    /// evidence. It authenticates nothing. It is for a certificate whose
+    /// certification was established another way, as a leaf of a subtree
+    /// recomputed whole and compared with an anchor.
+    pub fn check_policy(
+        &self,
+        expected_role: DeviceRole,
+        epoch: Epoch,
+        revoked: &BTreeSet<NodeId>,
+    ) -> Result<()> {
         if self.role != expected_role
             || self.valid_from > epoch
             || epoch > self.valid_until
@@ -208,9 +226,6 @@ impl DeviceCertificate {
                     || !(1..=crate::merkle::MAX_HEIGHT).contains(&commitment.height)
             })
         {
-            return Err(Error::Authentication);
-        }
-        if !pa.verify(&self.signing_bytes(), &self.pa_signature) {
             return Err(Error::Authentication);
         }
         Ok(())

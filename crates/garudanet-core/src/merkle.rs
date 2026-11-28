@@ -29,6 +29,7 @@ const SIGNED_ANCHOR_FIXED_BYTES: usize = 4 + MERKLE_ANCHOR_BYTES + 2;
 
 const LEAF_LABEL: &[u8] = b"EPICWSN-v1/merkle-leaf";
 const NODE_LABEL: &[u8] = b"EPICWSN-v1/merkle-node";
+const VOID_LABEL: &[u8] = b"EPICWSN-v1/merkle-void";
 const KEY_LABEL: &[u8] = b"EPICWSN-v1/mask-key-leaf";
 const ANCHOR_LABEL: &[u8] = b"EPICWSN-v1/merkle-anchor";
 pub(crate) const COMMITMENT_LABEL: &[u8] = b"EPICWSN-v1/mask-key-commitment";
@@ -120,6 +121,119 @@ impl MerkleAnchor {
             Ok(())
         } else {
             Err(Error::Authentication)
+        }
+    }
+}
+
+impl MerkleAnchor {
+    /// The anchor of the aligned subtree of `cluster_height` that holds the
+    /// leaf with content `parts`, whose `proof` under this anchor is
+    /// verified first. A device whose batch was laid out by cluster derives
+    /// the anchor of its cluster from its own certificate this way. Under
+    /// it a peer's certificate needs `cluster_height` siblings, and a
+    /// certificate of another cluster of the batch does not verify.
+    ///
+    /// `cluster_height` is the device's configuration and is trusted as
+    /// the anchor is: nothing in a certificate or a proof states it, and a
+    /// height larger than the one the batch was laid out with yields an
+    /// anchor that spans several clusters.
+    pub fn cluster_anchor(
+        &self,
+        parts: &[&[u8]],
+        proof: &[u8],
+        cluster_height: u8,
+    ) -> Result<MerkleAnchor> {
+        if !valid_height(cluster_height) || cluster_height >= self.height {
+            return Err(Error::InvalidConfiguration);
+        }
+        self.verify(parts, proof)?;
+        let index = u32::from(u16::from_le_bytes([proof[0], proof[1]]));
+        let lower = &proof[2..2 + cluster_height as usize * DIGEST_BYTES];
+        let root = merkle_root_from_path(
+            &merkle_leaf(parts),
+            index & ((1 << cluster_height) - 1),
+            lower,
+        )
+        .ok_or(Error::Authentication)?;
+        Ok(MerkleAnchor {
+            height: cluster_height,
+            root,
+        })
+    }
+}
+
+/// The root of a tree of fixed height from its leaves, taken one at a time
+/// in order, in memory proportional to the height. The leaves that are not
+/// given are void. A device that receives every certificate of its cluster
+/// recomputes the cluster's root with it, compares the result with its
+/// cluster anchor, and needs no proof for any certificate.
+pub struct SubtreeRoot {
+    height: u8,
+    count: u32,
+    /// The root of the completed subtree waiting at each level.
+    pending: [Digest; MAX_MERKLE_HEIGHT as usize + 1],
+}
+
+fn node(left: &Digest, right: &Digest) -> Digest {
+    let mut hasher = AsconHash256::new();
+    hasher.update(NODE_LABEL);
+    hasher.update(left);
+    hasher.update(right);
+    hasher.finalize().into()
+}
+
+impl SubtreeRoot {
+    pub fn new(height: u8) -> Result<Self> {
+        if !valid_height(height) {
+            return Err(Error::InvalidConfiguration);
+        }
+        Ok(Self {
+            height,
+            count: 0,
+            pending: [[0; DIGEST_BYTES]; MAX_MERKLE_HEIGHT as usize + 1],
+        })
+    }
+
+    /// Adds the next leaf. Refused once the tree is full.
+    pub fn push(&mut self, leaf: &Digest) -> Result<()> {
+        if u64::from(self.count) >> self.height != 0 {
+            return Err(Error::Capacity);
+        }
+        let mut current = *leaf;
+        let mut level = 0;
+        let mut position = self.count;
+        while position & 1 == 1 {
+            current = node(&self.pending[level], &current);
+            level += 1;
+            position >>= 1;
+        }
+        self.pending[level] = current;
+        self.count += 1;
+        Ok(())
+    }
+
+    /// The root, with every leaf not given void.
+    pub fn finish(&self) -> Digest {
+        let mut void: Digest = AsconHash256::new()
+            .chain_update(VOID_LABEL)
+            .finalize()
+            .into();
+        let mut current: Option<Digest> = None;
+        for level in 0..self.height as usize {
+            let waiting = (self.count >> level) & 1 == 1;
+            current = match (waiting, current) {
+                (true, Some(right)) => Some(node(&self.pending[level], &right)),
+                (true, None) => Some(node(&self.pending[level], &void)),
+                (false, Some(left)) => Some(node(&left, &void)),
+                (false, None) => None,
+            };
+            void = node(&void, &void);
+        }
+        match current {
+            Some(root) => root,
+            // Nothing was given, or the tree is full.
+            None if self.count == 0 => void,
+            None => self.pending[self.height as usize],
         }
     }
 }

@@ -249,10 +249,7 @@ fn fixture() -> &'static Fixture {
                 .map(|c| {
                     (
                         c.device_id,
-                        hash(&[
-                            b"EPICWSN-v1/certificate-digest",
-                            &c.encode().expect("certificate encodes"),
-                        ]),
+                        hash(&[b"EPICWSN-v1/certificate-digest", &c.signing_bytes()]),
                     )
                 })
                 .collect(),

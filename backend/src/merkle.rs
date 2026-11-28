@@ -188,6 +188,83 @@ impl MerkleAnchor {
     }
 }
 
+impl MerkleAnchor {
+    /// The anchor of the aligned subtree of `cluster_height` that holds the
+    /// leaf `message`, whose `proof` under this anchor is verified first.
+    ///
+    /// When the authority lays a batch out so that the devices of a cluster
+    /// fill one such subtree ([`issue_clustered_certificates`]), a device
+    /// derives the anchor of its cluster from its own certificate and
+    /// proof. Under it a peer's certificate needs `cluster_height` siblings
+    /// and not the whole path ([`cluster_proof`]), and a certificate of
+    /// another cluster of the batch does not verify at all.
+    ///
+    /// `cluster_height` is the device's configuration and is trusted as
+    /// the anchor is: nothing in a certificate or a proof states it. Any
+    /// height below the tree's yields the anchor of a real aligned subtree,
+    /// so a height larger than the one the batch was laid out with yields
+    /// an anchor that spans several clusters and binds to none of them.
+    pub fn cluster_anchor(
+        &self,
+        message: &[u8],
+        proof: &[u8],
+        cluster_height: u8,
+    ) -> Option<MerkleAnchor> {
+        if !valid_height(cluster_height)
+            || cluster_height >= self.height
+            || !self.verify(message, proof)
+        {
+            return None;
+        }
+        let index = u32::from(u16::from_le_bytes([proof[0], proof[1]]));
+        let lower = &proof[2..2 + usize::from(cluster_height) * DIGEST_BYTES];
+        Some(MerkleAnchor {
+            height: cluster_height,
+            root: root_from_path(
+                &leaf_digest(&[message]),
+                index & ((1 << cluster_height) - 1),
+                lower,
+            )?,
+        })
+    }
+}
+
+/// The proof of the same leaf under the anchor of its cluster: its position
+/// within the subtree and the siblings inside it. `None` if `proof` is not a
+/// proof of a tree higher than the cluster's.
+pub fn cluster_proof(proof: &[u8], cluster_height: u8) -> Option<Vec<u8>> {
+    let lower = usize::from(cluster_height) * DIGEST_BYTES;
+    if !valid_height(cluster_height)
+        || proof.len() < 2 + lower + DIGEST_BYTES
+        || (proof.len() - 2) % DIGEST_BYTES != 0
+        || proof.len() > 2 + usize::from(MAX_HEIGHT) * DIGEST_BYTES
+    {
+        return None;
+    }
+    let index = u16::from_le_bytes([proof[0], proof[1]]) & ((1u32 << cluster_height) - 1) as u16;
+    let mut out = index.to_le_bytes().to_vec();
+    out.extend_from_slice(&proof[2..2 + lower]);
+    Some(out)
+}
+
+/// The leaf of a certificate: the leaf digest of what the authority
+/// certifies.
+pub fn certificate_leaf(certificate: &DeviceCertificate) -> Digest {
+    leaf_digest(&[&certificate.signing_bytes()])
+}
+
+/// The root of the tree of `height` whose first leaves are `leaves`, the
+/// rest void. A device that is given every certificate of its cluster
+/// recomputes the cluster's root this way and needs no proof for any of
+/// them.
+pub fn subtree_root(height: u8, leaves: &[Digest]) -> Result<Digest> {
+    if leaves.is_empty() {
+        // Every leaf void.
+        return Ok(MerkleTree::build(height, &[empty_leaf()])?.root());
+    }
+    Ok(MerkleTree::build(height, leaves)?.root())
+}
+
 /// An anchor stands where the authority's verifying key stands: `message`
 /// is what the authority certified and `proof` is the position of its leaf,
 /// two bytes, followed by the siblings.
@@ -228,6 +305,9 @@ pub fn issue_merkle_certificates(
     height: u8,
     certificates: &mut [DeviceCertificate],
 ) -> Result<MerkleAnchor> {
+    if !valid_height(height) {
+        return Err(Error::InvalidConfig("tree height must be 1..=16"));
+    }
     let mut seen = std::collections::BTreeSet::new();
     if certificates
         .iter()
@@ -235,10 +315,78 @@ pub fn issue_merkle_certificates(
     {
         return Err(Error::DuplicateId);
     }
+    let positions: Vec<u32> = (0..certificates.len() as u32).collect();
+    certify(height, certificates.iter_mut().zip(positions).collect())
+}
+
+/// Certifies a batch laid out by cluster: the devices of each cluster, its
+/// sensors and their gateway, fill one aligned subtree of `cluster_height`,
+/// and unused positions are void. Every certificate receives its proof
+/// under the batch's anchor, which is returned. A device derives the anchor
+/// of its own cluster with [`MerkleAnchor::cluster_anchor`], from the same
+/// `cluster_height`, which it must be provisioned with as it is with the
+/// anchor.
+///
+/// A cluster names a device once. Two clusters may use the same device
+/// identifier, as they must when each numbers its sensors from 1: under a
+/// cluster's anchor the two certificates cannot be confused, because one
+/// of them does not verify. Under the batch's anchor they can, as two such
+/// certificates under one authority's signature can: a device that judges
+/// by the batch's anchor does not tell clusters apart.
+pub fn issue_clustered_certificates(
+    height: u8,
+    cluster_height: u8,
+    clusters: &mut [Vec<DeviceCertificate>],
+) -> Result<MerkleAnchor> {
+    if !valid_height(height) || !valid_height(cluster_height) || cluster_height >= height {
+        return Err(Error::InvalidConfig(
+            "a cluster's subtree is lower than the batch's tree",
+        ));
+    }
+    if clusters.len() > 1usize << (height - cluster_height)
+        || clusters
+            .iter()
+            .any(|cluster| cluster.is_empty() || cluster.len() > 1usize << cluster_height)
+    {
+        return Err(Error::InvalidConfig("clusters do not fit the tree"));
+    }
+    for cluster in clusters.iter() {
+        let mut seen = std::collections::BTreeSet::new();
+        if cluster
+            .iter()
+            .any(|certificate| !seen.insert(certificate.device_id))
+        {
+            return Err(Error::DuplicateId);
+        }
+    }
+    let mut positioned = Vec::new();
+    for (cluster, certificates) in clusters.iter_mut().enumerate() {
+        for (place, certificate) in certificates.iter_mut().enumerate() {
+            positioned.push((
+                certificate,
+                ((cluster as u32) << cluster_height) | place as u32,
+            ));
+        }
+    }
+    certify(height, positioned)
+}
+
+/// Hashes certificates into a tree at the given positions, with void leaves
+/// between and after them.
+fn certify(
+    height: u8,
+    mut certificates: Vec<(&mut DeviceCertificate, u32)>,
+) -> Result<MerkleAnchor> {
+    let certificates_len = certificates.len();
+    let last = certificates
+        .iter()
+        .map(|(_, position)| *position as usize)
+        .max()
+        .unwrap_or(0);
     // A root is fixed once computed, so a leaf that no device will accept
     // would cost a new batch: a commitment on a certificate that is not a
     // sensor's, or one of an impossible height, is refused here.
-    if certificates.iter().any(|certificate| {
+    if certificates.iter().any(|(certificate, _)| {
         certificate.key_commitment.is_some_and(|commitment| {
             certificate.role != crate::join::DeviceRole::Sensor || !valid_height(commitment.height)
         })
@@ -249,14 +397,17 @@ pub fn issue_merkle_certificates(
     }
     // The tree refuses more leaves than `2^height`, at most 65,536, so a
     // position fits the two bytes a proof gives it.
-    let leaves: Vec<Digest> = certificates
-        .iter()
-        .map(|certificate| leaf_digest(&[&certificate.signing_bytes()]))
-        .collect();
+    if certificates_len == 0 || !valid_height(height) || last >= 1usize << height {
+        return Err(Error::InvalidConfig("leaf count does not fit the tree"));
+    }
+    let mut leaves = vec![empty_leaf(); last + 1];
+    for (certificate, position) in &certificates {
+        leaves[*position as usize] = certificate_leaf(certificate);
+    }
     let tree = MerkleTree::build(height, &leaves)?;
-    for (index, certificate) in certificates.iter_mut().enumerate() {
-        let mut proof = (index as u16).to_le_bytes().to_vec();
-        proof.extend_from_slice(&tree.path(index as u32)?);
+    for (certificate, position) in certificates.iter_mut() {
+        let mut proof = (*position as u16).to_le_bytes().to_vec();
+        proof.extend_from_slice(&tree.path(*position)?);
         certificate.pa_signature = proof;
     }
     Ok(MerkleAnchor {
@@ -807,6 +958,183 @@ mod tests {
                 path_from_leaves(3, tree.leaves(), index).unwrap(),
                 tree.path(index).unwrap()
             );
+        }
+    }
+
+    /// A batch laid out by cluster: every cluster fills one aligned subtree,
+    /// each member derives the same anchor for it, and under that anchor a
+    /// member's certificate needs the siblings inside the subtree only,
+    /// while a certificate of another cluster does not verify at all.
+    #[test]
+    fn a_clustered_batch_gives_each_cluster_its_own_anchor() {
+        let mut clusters: Vec<Vec<DeviceCertificate>> = vec![
+            (1..=3).map(certificate).collect(),
+            (11..=15).map(certificate).collect(),
+            vec![certificate(21)],
+        ];
+        let anchor = issue_clustered_certificates(6, 3, &mut clusters).unwrap();
+        let verify = |certificate: &DeviceCertificate, under: &MerkleAnchor| {
+            certificate
+                .verify(DeviceRole::Sensor, 5, &BTreeSet::new(), under)
+                .is_ok()
+        };
+        let mut anchors = Vec::new();
+        for cluster in &clusters {
+            let leaves: Vec<Digest> = cluster.iter().map(certificate_leaf).collect();
+            let expected = MerkleAnchor {
+                height: 3,
+                root: subtree_root(3, &leaves).unwrap(),
+            };
+            for certificate in cluster {
+                assert!(verify(certificate, &anchor));
+                assert_eq!(certificate.pa_signature.len(), 2 + 6 * 32);
+                assert_eq!(
+                    anchor.cluster_anchor(
+                        &certificate.signing_bytes(),
+                        &certificate.pa_signature,
+                        3
+                    ),
+                    Some(expected)
+                );
+            }
+            anchors.push(expected);
+        }
+        assert!(anchors[0] != anchors[1] && anchors[1] != anchors[2] && anchors[0] != anchors[2]);
+        for (index, cluster) in clusters.iter().enumerate() {
+            for certificate in cluster {
+                let mut short = certificate.clone();
+                short.pa_signature = cluster_proof(&certificate.pa_signature, 3).unwrap();
+                assert_eq!(short.pa_signature.len(), 2 + 3 * 32);
+                for (other, cluster_anchor) in anchors.iter().enumerate() {
+                    assert_eq!(verify(&short, cluster_anchor), other == index);
+                }
+                // The whole proof is for the batch's anchor and the short
+                // one for the cluster's: neither passes for the other.
+                assert!(!verify(certificate, &anchors[index]));
+                assert!(!verify(&short, &anchor));
+            }
+        }
+        // The anchor of a cluster is derived from a certificate that
+        // verifies, in a subtree lower than the tree.
+        let member = &clusters[1][2];
+        let (content, proof) = (member.signing_bytes(), &member.pa_signature);
+        let mut wrong = proof.clone();
+        wrong[40] ^= 1;
+        assert_eq!(anchor.cluster_anchor(&content, &wrong, 3), None);
+        assert_eq!(anchor.cluster_anchor(b"another", proof, 3), None);
+        for height in [0u8, 6, 7, 17] {
+            assert_eq!(anchor.cluster_anchor(&content, proof, height), None);
+            assert_eq!(cluster_proof(proof, height), None, "height {height}");
+        }
+        assert!(anchor.cluster_anchor(&content, proof, 5).is_some());
+        assert_eq!(cluster_proof(&proof[..proof.len() - 1], 3), None);
+        assert_eq!(cluster_proof(&proof[..2 + 3 * 32], 3), None);
+    }
+
+    /// The layout written out: cluster `k` starts at leaf `k * 2^c` and
+    /// unused places are void.
+    #[test]
+    fn a_clustered_batch_is_laid_out_by_position() {
+        let leaf = |certificate: &DeviceCertificate| {
+            hash(&[b"EPICWSN-v1/merkle-leaf", &certificate.signing_bytes()])
+        };
+        let node = |l: &Digest, r: &Digest| hash(&[b"EPICWSN-v1/merkle-node", l, r]);
+        let void = hash(&[b"EPICWSN-v1/merkle-void"]);
+        let mut clusters = vec![vec![certificate(1)], vec![certificate(2), certificate(3)]];
+        let anchor = issue_clustered_certificates(2, 1, &mut clusters).unwrap();
+        assert_eq!(
+            anchor.root,
+            node(
+                &node(&leaf(&clusters[0][0]), &void),
+                &node(&leaf(&clusters[1][0]), &leaf(&clusters[1][1]))
+            )
+        );
+        assert_eq!(clusters[1][1].pa_signature[..2], [3, 0]);
+        assert_eq!(
+            cluster_proof(&clusters[1][1].pa_signature, 1).unwrap()[..2],
+            [1, 0]
+        );
+        // What does not fit: a cluster larger than its subtree, more
+        // clusters than subtrees, an empty cluster, a subtree as high as the
+        // tree, a device named twice.
+        let three = || (1..=3).map(certificate).collect::<Vec<_>>();
+        assert!(issue_clustered_certificates(2, 1, &mut [three()]).is_err());
+        assert!(
+            issue_clustered_certificates(
+                2,
+                1,
+                &mut [
+                    vec![certificate(1)],
+                    vec![certificate(2)],
+                    vec![certificate(3)]
+                ]
+            )
+            .is_err()
+        );
+        assert!(issue_clustered_certificates(2, 1, &mut [vec![certificate(1)], vec![]]).is_err());
+        assert!(issue_clustered_certificates(2, 2, &mut [three()]).is_err());
+        assert!(issue_clustered_certificates(2, 0, &mut [three()]).is_err());
+        assert_eq!(
+            issue_clustered_certificates(3, 1, &mut [vec![certificate(1), certificate(1)]]),
+            Err(Error::DuplicateId)
+        );
+        // A plain batch keeps its own errors.
+        assert_eq!(
+            issue_merkle_certificates(0, &mut three()),
+            Err(Error::InvalidConfig("tree height must be 1..=16"))
+        );
+        // No leaf at all is a tree of void leaves.
+        assert_eq!(
+            subtree_root(2, &[]).unwrap(),
+            MerkleTree::build(2, &[empty_leaf()]).unwrap().root()
+        );
+        // A proof longer than any tree's is not cut.
+        assert_eq!(cluster_proof(&[0u8; 2 + 17 * 32], 3), None);
+        assert!(cluster_proof(&[0u8; 2 + 16 * 32], 3).is_some());
+    }
+
+    /// Clusters number their sensors from 1, so two clusters of a batch use
+    /// the same identifiers. Under a cluster's anchor the two certificates
+    /// with one identifier cannot be confused: the other cluster's does not
+    /// verify. Under the batch's anchor both verify, as both would under
+    /// one authority's signature.
+    #[test]
+    fn clusters_may_reuse_identifiers_and_their_anchors_tell_them_apart() {
+        let mut clusters: Vec<Vec<DeviceCertificate>> = (0..2u8)
+            .map(|cluster| {
+                (1..=4)
+                    .map(|id| {
+                        let mut c = certificate(id);
+                        c.verifying_key[1] = cluster;
+                        c
+                    })
+                    .collect()
+            })
+            .collect();
+        let batch = issue_clustered_certificates(4, 2, &mut clusters).unwrap();
+        let anchor_of = |certificate: &DeviceCertificate| {
+            batch
+                .cluster_anchor(&certificate.signing_bytes(), &certificate.pa_signature, 2)
+                .unwrap()
+        };
+        let first = anchor_of(&clusters[0][0]);
+        let second = anchor_of(&clusters[1][0]);
+        let verify = |certificate: &DeviceCertificate, under: &MerkleAnchor| {
+            certificate
+                .verify(DeviceRole::Sensor, 5, &BTreeSet::new(), under)
+                .is_ok()
+        };
+        for (ours, theirs) in clusters[0].iter().zip(&clusters[1]) {
+            assert_eq!(ours.device_id, theirs.device_id);
+            let short = |certificate: &DeviceCertificate| {
+                let mut short = certificate.clone();
+                short.pa_signature = cluster_proof(&certificate.pa_signature, 2).unwrap();
+                short
+            };
+            assert!(verify(&short(ours), &first) && !verify(&short(theirs), &first));
+            assert!(verify(&short(theirs), &second) && !verify(&short(ours), &second));
+            // The batch's anchor does not tell them apart.
+            assert!(verify(ours, &batch) && verify(theirs, &batch));
         }
     }
 

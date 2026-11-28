@@ -23,10 +23,13 @@ use garudanet::{
     error::Result,
     join::{DeviceRole, JoinParameters},
     mask_keys::{
-        CommittedMaskKeys, PeerDirectory, establish_pairwise_roots,
+        ClusterLeaf, CommittedMaskKeys, PeerDirectory, establish_pairwise_roots,
         establish_pairwise_roots_committed,
     },
-    merkle::{KeyCommitment, issue_merkle_certificates, path_from_leaves},
+    merkle::{
+        KeyCommitment, certificate_leaf, cluster_proof, issue_clustered_certificates,
+        issue_merkle_certificates, path_from_leaves,
+    },
     pqc::{
         MlDsa44Identity, MlDsa65Identity, MlDsa65Verifier, MlKem512Decapsulator,
         ml_kem_512_encapsulate,
@@ -764,23 +767,14 @@ fn key_setup() -> BTreeMap<String, Value> {
         // as the anchor is at hand outside it.
         let authority_verifier = authority.verifier();
         for _ in 0..directory_reps {
+            // The copies are made outside the timers.
+            let (signed_input, merkle_input) = (certificates.clone(), merkle_certificates.clone());
             let start = Instant::now();
-            PeerDirectory::verified(
-                certificates.iter().cloned(),
-                1,
-                &BTreeSet::new(),
-                &authority_verifier,
-            )
-            .unwrap();
+            PeerDirectory::verified(signed_input, 1, &BTreeSet::new(), &authority_verifier)
+                .unwrap();
             signed_directory_ns.push(start.elapsed().as_nanos() as u64);
             let start = Instant::now();
-            PeerDirectory::verified(
-                merkle_certificates.iter().cloned(),
-                1,
-                &BTreeSet::new(),
-                &anchor,
-            )
-            .unwrap();
+            PeerDirectory::verified(merkle_input, 1, &BTreeSet::new(), &anchor).unwrap();
             merkle_directory_ns.push(start.elapsed().as_nanos() as u64);
         }
         let identities: BTreeMap<NodeId, Ed25519Identity> = (1..=members as NodeId)
@@ -983,7 +977,261 @@ fn epochs() -> BTreeMap<String, Value> {
     out
 }
 
+/// Height of a cluster's subtree: up to 63 sensors and their gateway.
+const CLUSTER_HEIGHT: u8 = 6;
+
+/// The batch of 1,024 laid out by cluster, measured apart (`--cluster`):
+/// the join with both certificates carried under the cluster's anchor,
+/// against the join under the batch's anchor, and what a sensor is given
+/// and checks to know the certificates of a 32-sensor cluster, in four
+/// forms: signed, whole proofs, cluster proofs, and the cluster given whole
+/// with no proofs.
+fn cluster_report() -> Value {
+    let revoked = BTreeSet::new();
+    let commitment = KeyCommitment {
+        first_generation: 1,
+        height: KEY_TREE_HEIGHT,
+        root: [0x3c; 32],
+    };
+    let parameters = JoinParameters {
+        cluster: ClusterConfig::default(),
+        suite_id: 0x01,
+    };
+    let short = |certificate: &garudanet::join::DeviceCertificate| {
+        let mut short = certificate.clone();
+        short.pa_signature = cluster_proof(&certificate.pa_signature, CLUSTER_HEIGHT).unwrap();
+        short
+    };
+    let reps = 300;
+    let (mut whole_ns, mut cluster_ns) = (Vec::new(), Vec::new());
+    let (mut whole_sizes, mut cluster_sizes) = ([0usize; 4], [0usize; 4]);
+    let mut certificate_sizes = [0usize; 4];
+    for rep in 0..reps {
+        let mut nonce = [0u8; 32];
+        nonce[..8].copy_from_slice(&(rep as u64).to_le_bytes());
+        let gateway = MlDsa65Identity::generate();
+        let sensor = MlDsa44Identity::generate();
+        // Sixteen clusters of one batch; the first holds the gateway and
+        // the sensor, the others one device each.
+        let filler = MlDsa44Identity::generate();
+        let mut clusters = vec![vec![
+            unissued_certificate(100, DeviceRole::Gateway, 0, 10_000, &gateway, None),
+            unissued_certificate(1, DeviceRole::Sensor, 0, 10_000, &sensor, Some(commitment)),
+        ]];
+        for other in 1..16u16 {
+            clusters.push(vec![unissued_certificate(
+                1_000 + other,
+                DeviceRole::Sensor,
+                0,
+                10_000,
+                &filler,
+                None,
+            )]);
+        }
+        let batch =
+            issue_clustered_certificates(ANCHOR_HEIGHT, CLUSTER_HEIGHT, &mut clusters).unwrap();
+        let (gateway_whole, sensor_whole) = (clusters[0][0].clone(), clusters[0][1].clone());
+        let cluster = batch
+            .cluster_anchor(
+                &sensor_whole.signing_bytes(),
+                &sensor_whole.pa_signature,
+                CLUSTER_HEIGHT,
+            )
+            .unwrap();
+        let (gateway_short, sensor_short) = (short(&gateway_whole), short(&sensor_whole));
+        certificate_sizes = [
+            sensor_whole.encode().unwrap().len(),
+            gateway_whole.encode().unwrap().len(),
+            sensor_short.encode().unwrap().len(),
+            gateway_short.encode().unwrap().len(),
+        ];
+        let mut forms = [
+            (
+                &batch,
+                sensor_whole,
+                &gateway_whole,
+                &mut whole_ns,
+                &mut whole_sizes,
+            ),
+            (
+                &cluster,
+                sensor_short,
+                &gateway_short,
+                &mut cluster_ns,
+                &mut cluster_sizes,
+            ),
+        ];
+        // The form measured first alternates.
+        if rep % 2 == 1 {
+            forms.swap(0, 1);
+        }
+        for (anchor, sensor_certificate, gateway_certificate, ns, sizes) in forms {
+            let start = Instant::now();
+            let (state, m1) = SensorJoin::begin(sensor_certificate, 1, nonce).unwrap();
+            let (gateway_state, m2) = gateway_accept_request(
+                &m1,
+                1,
+                &revoked,
+                anchor,
+                gateway_certificate,
+                &gateway,
+                parameters.clone(),
+            )
+            .unwrap();
+            let (state, m3) = state
+                .handle_response(&m2, 1, &revoked, anchor, &sensor)
+                .unwrap();
+            let (gateway_state, m4) = gateway_state.handle_confirmation(&m3).unwrap();
+            let keys = state.handle_roster_ack(&m4).unwrap();
+            ns.push(start.elapsed().as_nanos() as u64);
+            assert_eq!(keys, gateway_state.keys);
+            *sizes = [m1.len(), m2.len(), m3.len(), m4.len()];
+        }
+    }
+
+    // The certificates of a cluster of 32 sensors and their gateway.
+    let members = 32usize;
+    let authority = MlDsa65Identity::generate();
+    let authority_verifier = authority.verifier();
+    let identities: Vec<MlDsa44Identity> =
+        (0..members).map(|_| MlDsa44Identity::generate()).collect();
+    let unissued = |id: usize| {
+        unissued_certificate(
+            id as NodeId + 1,
+            DeviceRole::Sensor,
+            0,
+            10_000,
+            &identities[id],
+            Some(commitment),
+        )
+    };
+    let signed: Vec<_> = (0..members)
+        .map(|id| {
+            let mut certificate = unissued(id);
+            certificate.issue(&authority);
+            certificate
+        })
+        .collect();
+    let mut clusters = vec![
+        (0..members)
+            .map(unissued)
+            .chain([unissued_certificate(
+                100,
+                DeviceRole::Gateway,
+                0,
+                10_000,
+                &MlDsa65Identity::generate(),
+                None,
+            )])
+            .collect::<Vec<_>>(),
+    ];
+    let filler = MlDsa44Identity::generate();
+    for other in 1..16u16 {
+        clusters.push(vec![unissued_certificate(
+            1_000 + other,
+            DeviceRole::Sensor,
+            0,
+            10_000,
+            &filler,
+            None,
+        )]);
+    }
+    let batch = issue_clustered_certificates(ANCHOR_HEIGHT, CLUSTER_HEIGHT, &mut clusters).unwrap();
+    let whole: Vec<_> = clusters[0][..members].to_vec();
+    let cluster = batch
+        .cluster_anchor(
+            &whole[0].signing_bytes(),
+            &whole[0].pa_signature,
+            CLUSTER_HEIGHT,
+        )
+        .unwrap();
+    let with_cluster_proofs: Vec<_> = whole.iter().map(short).collect();
+    let given_whole: Vec<ClusterLeaf> = clusters[0]
+        .iter()
+        .map(|certificate| {
+            if certificate.role == DeviceRole::Sensor {
+                let mut bare = certificate.clone();
+                bare.pa_signature.clear();
+                ClusterLeaf::Certificate(bare)
+            } else {
+                ClusterLeaf::Other(certificate_leaf(certificate))
+            }
+        })
+        .collect();
+    let bytes = |certificates: &[garudanet::join::DeviceCertificate]| -> usize {
+        certificates.iter().map(|c| c.encode().unwrap().len()).sum()
+    };
+    let given_whole_bytes: usize = given_whole
+        .iter()
+        .map(|leaf| match leaf {
+            ClusterLeaf::Certificate(certificate) => certificate.encode().unwrap().len(),
+            ClusterLeaf::Other(_) => 32,
+        })
+        .sum();
+    let mut ns: [Vec<u64>; 4] = Default::default();
+    // Each form is given its own copy of the certificates, made outside the
+    // timer, and the order of the four rotates from one repetition to the
+    // next, so that none is measured on a warmer machine than the others.
+    for rep in 0..40usize {
+        for turn in 0..4 {
+            let form = (rep + turn) % 4;
+            let elapsed = match form {
+                0 => {
+                    let input = signed.clone();
+                    let start = Instant::now();
+                    PeerDirectory::verified(input, 1, &revoked, &authority_verifier).unwrap();
+                    start.elapsed()
+                }
+                1 => {
+                    let input = whole.clone();
+                    let start = Instant::now();
+                    PeerDirectory::verified(input, 1, &revoked, &batch).unwrap();
+                    start.elapsed()
+                }
+                2 => {
+                    let input = with_cluster_proofs.clone();
+                    let start = Instant::now();
+                    PeerDirectory::verified(input, 1, &revoked, &cluster).unwrap();
+                    start.elapsed()
+                }
+                _ => {
+                    let input = given_whole.clone();
+                    let start = Instant::now();
+                    PeerDirectory::verified_cluster(input, 1, &revoked, &cluster).unwrap();
+                    start.elapsed()
+                }
+            };
+            ns[form].push(elapsed.as_nanos() as u64);
+        }
+    }
+    let [signed_ns, whole_dir_ns, cluster_dir_ns, given_ns] = ns;
+    json!({
+        "cluster_report_version": 2,
+        "anchor_height": ANCHOR_HEIGHT,
+        "cluster_height": CLUSTER_HEIGHT,
+        "join": {
+            "batch_anchor": {"messages": whole_sizes, "total_bytes": whole_sizes.iter().sum::<usize>(),
+                             "sensor_certificate_bytes": certificate_sizes[0],
+                             "gateway_certificate_bytes": certificate_sizes[1], "ns": whole_ns},
+            "cluster_anchor": {"messages": cluster_sizes, "total_bytes": cluster_sizes.iter().sum::<usize>(),
+                               "sensor_certificate_bytes": certificate_sizes[2],
+                               "gateway_certificate_bytes": certificate_sizes[3], "ns": cluster_ns},
+        },
+        "directory": {
+            "members": members,
+            "signed": {"bytes": bytes(&signed), "verify_ns": signed_ns},
+            "whole_proofs": {"bytes": bytes(&whole), "verify_ns": whole_dir_ns},
+            "cluster_proofs": {"bytes": bytes(&with_cluster_proofs), "verify_ns": cluster_dir_ns},
+            "given_whole": {"bytes": given_whole_bytes, "verify_ns": given_ns},
+        },
+    })
+}
+
 fn main() {
+    if std::env::args().any(|argument| argument == "--cluster") {
+        println!("{}", serde_json::to_string(&cluster_report()).unwrap());
+        return;
+    }
     let out = json!({
         "baseline_version": 3,
         "dimensions": DIMENSIONS,

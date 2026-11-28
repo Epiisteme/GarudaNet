@@ -101,8 +101,11 @@ pub trait PeerDirectory {
     fn members(&self) -> u64;
     /// ML-DSA verifying key from the member's verified certificate.
     fn verifying_key(&self, node: u16) -> Result<&[u8]>;
-    /// Ascon-Hash256 of `"EPICWSN-v1/certificate-digest"` and the member's
-    /// encoded certificate.
+    /// Ascon-Hash256 of `"EPICWSN-v1/certificate-digest"` and what the
+    /// authority certified in the member's certificate, without the
+    /// authority's evidence: [`crate::CertificateView::digest`]. Sensors
+    /// that hold a peer's certificate with a signature, a whole proof, a
+    /// cluster proof or none then derive one digest.
     fn certificate_digest(&self, node: u16) -> Result<Digest>;
     /// The commitment to generation keys in the member's verified
     /// certificate, if it carries one. A member with a commitment is

@@ -95,6 +95,95 @@ device into an existing batch, which it can under signatures.
   for the web PKI, there is no public log and no cosigner. The tree is a
   compression of the authority's signatures, not an audit mechanism.
 
+## Batches laid out by cluster
+
+A cluster's devices, its sensors and their gateway, talk to each other and
+to no other device of the batch. `issue_clustered_certificates` therefore
+places each cluster in one aligned subtree of the batch's tree, of a height
+`c` lower than the tree's: 6 for up to 63 sensors and a gateway. Every
+certificate still carries its whole proof under the batch's anchor. A
+cluster names a device once; two clusters may use the same identifiers, as
+they must when each numbers its sensors from 1 to 64.
+
+The height `c` is provisioned with the anchor and is trusted as the anchor
+is. Nothing in a certificate or a proof states it, and any height below the
+tree's yields the anchor of a real aligned subtree: a device configured
+with a larger height than the batch was laid out with holds an anchor that
+spans several clusters and binds to none.
+
+- **The anchor of a cluster.** The first `c` siblings of a device's own
+  proof lead from its leaf to the root of its cluster's subtree. A device
+  verifies its own certificate under the batch's anchor and keeps that
+  subtree's root and height as its cluster anchor
+  (`MerkleAnchor::cluster_anchor`; `CertificateView::cluster_anchor` in the
+  core). It is an anchor like any other: the same verification code runs
+  against it.
+- **Cluster proofs.** Under the cluster's anchor a certificate needs its
+  position in the subtree and `c` siblings (`cluster_proof` cuts them out
+  of a whole proof): 194 bytes at `c = 6` against 322. The join is 11,158
+  bytes against 11,414.
+- **A cluster given whole.** A sensor that is given every leaf of its
+  cluster's subtree, its peers' certificates and the bare leaf digest of
+  the gateway and of any device that is not a member, recomputes the
+  subtree's root and compares it with its cluster anchor
+  (`PeerDirectory::verified_cluster` on the host). No certificate then needs
+  a proof. The core provides the parts and not the whole: `SubtreeRoot`
+  computes the root one leaf at a time in memory proportional to the
+  height, `CertificateView::leaf` gives a certificate's leaf and
+  `CertificateView::check_policy` its role, validity and revocation; the
+  integrator pushes the leaves, compares the root with the cluster anchor
+  and applies the policy check, and a test runs that procedure against the
+  host on three inputs that must be accepted and ten that must not. The certificates of 32
+  sensors and the leaf of their gateway are 43,680 bytes this way, against
+  53,952 bytes for the sensors' certificates with whole proofs and 149,536
+  with signatures. The roster is the certificates given: whoever supplies
+  the leaves can leave a member out by giving its bare leaf, as it can
+  under any form by withholding a certificate, and cannot add a device the
+  authority did not certify in the cluster. An expired or revoked sensor
+  is given as a bare leaf.
+- **Cluster binding.** A certificate of another cluster of the same batch
+  does not verify under a cluster's anchor, provided the device holds the
+  height the batch was laid out with. Certificates carry no cluster field,
+  so under the batch's anchor, as under the authority's signature, any
+  device of the batch with the right role is accepted, and two clusters'
+  sensors with the same identifier cannot be told apart; a device that
+  judges by its cluster's anchor accepts its own cluster only. A device
+  that must accept more holds more anchors.
+
+So that sensors which hold a peer's certificate in different forms agree,
+the digest of a certificate in the key-establishment transcript now covers
+what the authority certified and not the evidence. This changes that
+transcript for every form, the signed one included, and no byte on the
+wire; a sensor at an earlier commit and one at this commit fail key
+confirmation with each other. What the evidence carried into the transcript
+and the certified bytes do not is where and by whom a certificate was
+certified: two sensors that accepted the same certified bytes under
+different anchors, or one under an anchor and one under a signature, now
+derive the same transcript. Each still verified the certificate itself.
+
+What this does not change: how a sensor obtains its peers' certificates is
+still outside the protocol, so the saving in a cluster given whole is a
+saving in what a deployment must deliver, not in a measured exchange. The
+gain in the join is 256 bytes, two percent, and no time. The layout is
+fixed with the batch: a device moved to another cluster needs a
+certificate in a later batch, and its earlier certificate stays valid
+under its earlier cluster's anchor until it expires or the device is
+revoked. The symbolic model does not cover cluster anchors.
+
+An independent AI-assisted review of the first version of this addition
+found no input that makes a cluster anchor or a cluster given whole accept
+what the authority did not certify, and no difference between host and core
+in 180 derived anchors, 518 subtree roots and 140 digests and leaves, apart
+from a subtree with no leaf at all, which the host refused and now accepts
+as the core does. It found that device identifiers had to be unique in the
+whole batch while members are numbered 1 to 64, so that a batch of several
+clusters could not be used for key establishment; identifiers are now
+unique per cluster. It found three checks of a cluster given whole with no
+test, that the core lacked the policy check the host applies, statements in
+this note that held only for a correctly configured height, and timers in
+the measurement that included copying the certificates. These are
+corrected. The corrections have not been reviewed a second time.
+
 ## Committed generation keys
 
 In pairwise mask-key establishment each sensor advertises an ML-KEM-512 key
@@ -266,5 +355,7 @@ peers encapsulated to.
 | Certificate with commitment | `join::DeviceCertificate::key_commitment` | `CertificateView::key_commitment` |
 | What a device trusts | the verifier passed to the join | `Authority` in `JoinTrust` |
 | Several batches | `merkle::MerkleAnchors` | `Authority::Merkle(&[MerkleAnchor])` |
+| Layout by cluster | `merkle::issue_clustered_certificates`, `MerkleAnchor::cluster_anchor`, `cluster_proof` | `MerkleAnchor::cluster_anchor`, `CertificateView::cluster_anchor` |
+| A cluster given whole | `mask_keys::PeerDirectory::verified_cluster`, `merkle::subtree_root` | `SubtreeRoot`, `CertificateView::{leaf, digest}` |
 | Committed keys | `mask_keys::CommittedMaskKeys` (`resume`, `state`), `begin_committed`, `finish_committed` | `MaskKeyStore::{mask_key_nonce, mask_key_path, retire_mask_key, mask_key_retired}`, `PeerDirectory::key_commitment` |
 | Checking an advertised key | `merkle::KeyCommitment::verify` | `KeyCommitment::verify` |
