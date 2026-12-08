@@ -647,6 +647,49 @@ mod tests {
         verify_confirmation(&first, &confirmation, &sensor_identity).unwrap();
     }
 
+    /// The transcript written out: the authority's evidence of each
+    /// certificate is preceded by its length, so that what was certified
+    /// and the evidence for it cannot be split in two ways.
+    #[test]
+    fn the_transcript_frames_the_evidence_of_each_certificate() {
+        let pa = TestIdentity(1);
+        let mut sensor = certificate(7, DeviceRole::Sensor, &pa);
+        sensor.pa_signature = vec![0xa1; 5];
+        let mut gateway = certificate(1, DeviceRole::Gateway, &pa);
+        gateway.pa_signature = vec![0xb2; 3];
+        let request = JoinRequest {
+            certificate: sensor.clone(),
+            ephemeral_kem_public_key: vec![4; 800],
+            nonce: [5; 32],
+            requested_suite: 0x01,
+        };
+        let mut expected = b"EPICWSN-v1/join-request".to_vec();
+        expected.extend_from_slice(&sensor.signing_bytes());
+        expected.extend_from_slice(&[5, 0, 0, 0]);
+        expected.extend_from_slice(&[0xa1; 5]);
+        expected.extend_from_slice(&800u32.to_le_bytes());
+        expected.extend_from_slice(&[4; 800]);
+        expected.extend_from_slice(&[5; 32]);
+        expected.push(0x01);
+        assert_eq!(request.transcript_bytes(), expected);
+        let parameters = JoinParameters {
+            cluster: ClusterConfig::default(),
+            suite_id: 0x01,
+        };
+        assert_eq!(
+            join_transcript_hash(&request, &[9; 768], &gateway, &parameters),
+            hash(&[
+                b"EPICWSN-v1/join-transcript",
+                &expected,
+                &[9; 768],
+                &gateway.signing_bytes(),
+                &[3, 0, 0, 0],
+                &[0xb2; 3],
+                &parameters.encode(),
+            ])
+        );
+    }
+
     #[test]
     fn revocation_and_role_are_enforced() {
         let pa = TestIdentity(1);

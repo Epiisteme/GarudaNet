@@ -113,6 +113,10 @@ impl<const M: usize> MaskKeyStore for KemStore<M> {
         Ok(())
     }
 
+    fn commits_mask_keys(&self) -> bool {
+        self.committed.is_some()
+    }
+
     fn mask_key_nonce(&mut self, nonce: &mut [u8; MASK_KEY_NONCE_BYTES]) -> Result<()> {
         if self.committed.is_none() {
             return Err(Error::InvalidState);

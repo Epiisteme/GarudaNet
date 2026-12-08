@@ -144,8 +144,19 @@ pub trait MaskKeyStore: PairwiseRoots {
         public_key: &mut [u8; ML_KEM_512_PUBLIC_KEY_BYTES],
     ) -> Result<()>;
 
+    /// Whether this store holds committed generation keys. It must agree
+    /// with the sensor's certificate: [`SensorMaskKeys::begin`] refuses a
+    /// store that says otherwise, in either direction, so a committed key
+    /// is never advertised under a signature and never left unretired.
+    fn commits_mask_keys(&self) -> bool {
+        false
+    }
+
     /// Fills `nonce` from the health-tested random source. A committed
-    /// sensor draws one for every attempt.
+    /// sensor draws one for every attempt, and the protection against a
+    /// replayed earlier attempt is exactly as good as this value is fresh:
+    /// a source that repeats after a reset reopens it. An all-zero value is
+    /// refused; nothing else about it can be checked here.
     fn mask_key_nonce(&mut self, _nonce: &mut [u8; MASK_KEY_NONCE_BYTES]) -> Result<()> {
         Err(Error::InvalidState)
     }
@@ -451,6 +462,9 @@ impl<const M: usize> SensorMaskKeys<M> {
         let generation = store.generation();
         let scope = scope(cluster, generation);
         let commitment = directory.key_commitment(id)?;
+        if store.commits_mask_keys() != commitment.is_some() {
+            return Err(Error::InvalidState);
+        }
         // What an interrupted attempt left staged is not a root.
         store.discard_staged_roots()?;
         let mut public_key = [0u8; ML_KEM_512_PUBLIC_KEY_BYTES];
@@ -476,6 +490,13 @@ impl<const M: usize> SensorMaskKeys<M> {
             // anything is sent.
             Some(commitment) => store
                 .mask_key_nonce(&mut nonce)
+                .and_then(|()| {
+                    if nonce == [0u8; MASK_KEY_NONCE_BYTES] {
+                        Err(Error::EntropyHealth)
+                    } else {
+                        Ok(())
+                    }
+                })
                 .and_then(|()| store.mask_key_path(&mut advert[path_at..]))
                 .and_then(|len| {
                     let path = advert[path_at..].get(..len).ok_or(Error::Capacity)?;
@@ -888,9 +909,11 @@ impl<const M: usize> SensorMaskKeys<M> {
     /// sensor has the store retire it and checks that too, and only then
     /// commits the staged roots, which the store exposes for aggregation
     /// from here on, and checks that the store now holds a root for every
-    /// peer and no other. If erasure, retirement or the commit fails nothing
-    /// is exposed, and `finish` may be called again or the generation
-    /// aborted. For a committed sensor a failure after the key was retired
+    /// peer and no other. If erasure or retirement fails nothing is exposed,
+    /// and the same holds if the commit fails, provided the store's commit
+    /// is all or none as [`MaskKeyStore::commit_roots`] requires: the check
+    /// of what the store holds comes after the commit and cannot undo a
+    /// partial one. `finish` may be called again or the generation aborted. For a committed sensor a failure after the key was retired
     /// leaves one way forward: `finish` again. Its key for this generation
     /// is gone, so after an abort it takes part again from the next
     /// generation.
@@ -995,6 +1018,10 @@ pub(crate) mod test_support {
         pub committed: bool,
         pub generation_retired: bool,
         nonces: u8,
+        /// Fault injection: the random source returns zeros.
+        pub zero_nonce: bool,
+        /// Fault injection: the store says it holds no committed keys.
+        pub denies_commitment: bool,
     }
 
     /// The committed toy key of `node` for `generation`.
@@ -1055,6 +1082,8 @@ pub(crate) mod test_support {
                 committed: false,
                 generation_retired: false,
                 nonces: 0,
+                zero_nonce: false,
+                denies_commitment: false,
             }
         }
     }
@@ -1189,9 +1218,17 @@ pub(crate) mod test_support {
             Ok(self.secret.is_none())
         }
 
+        fn commits_mask_keys(&self) -> bool {
+            self.committed && !self.denies_commitment
+        }
+
         fn mask_key_nonce(&mut self, nonce: &mut [u8; MASK_KEY_NONCE_BYTES]) -> Result<()> {
             if !self.committed {
                 return Err(Error::InvalidState);
+            }
+            if self.zero_nonce {
+                nonce.fill(0);
+                return Ok(());
             }
             self.nonces += 1;
             nonce.copy_from_slice(
@@ -2311,6 +2348,149 @@ mod tests {
             Some(Error::InvalidState)
         );
         assert_eq!(store.mask_key_erased(), Ok(true));
+    }
+
+    /// The store and the certificate must agree on whether the keys are
+    /// committed, and the value drawn for an attempt must not be zeros.
+    /// Either fault ends `begin` with nothing advertised and no key left.
+    #[test]
+    fn a_store_out_of_step_with_the_certificate_does_not_begin() {
+        let mut advert = [0u8; MASK_KEY_ADVERT_BYTES];
+        let mut signer = ToySigner(2, None);
+        let mut directory = ToyDirectory::new(N as u16);
+        directory.committed = 0b0010;
+        // The certificate commits and the store says it does not.
+        let mut store = ToyStore::<8>::new(1, 1, 2);
+        store.committed = true;
+        store.denies_commitment = true;
+        assert_eq!(
+            SensorMaskKeys::<8>::begin(&directory, &mut store, &mut signer, &mut advert).err(),
+            Some(Error::InvalidState)
+        );
+        // The store holds committed keys and the directory reports no
+        // commitment: the key would be signed and never retired.
+        store.denies_commitment = false;
+        directory.committed = 0;
+        assert_eq!(
+            SensorMaskKeys::<8>::begin(&directory, &mut store, &mut signer, &mut advert).err(),
+            Some(Error::InvalidState)
+        );
+        assert_eq!(store.mask_key_attempt(), 0, "no key was generated");
+        // A random source that returns zeros.
+        directory.committed = 0b0010;
+        store.zero_nonce = true;
+        assert_eq!(
+            SensorMaskKeys::<8>::begin(&directory, &mut store, &mut signer, &mut advert).err(),
+            Some(Error::EntropyHealth)
+        );
+        assert_eq!(store.mask_key_erased(), Ok(true));
+        store.zero_nonce = false;
+        SensorMaskKeys::<8>::begin(&directory, &mut store, &mut signer, &mut advert).unwrap();
+    }
+
+    /// The methods a committed sensor needs refuse by default, so a store
+    /// that does not implement them cannot serve one.
+    #[test]
+    fn the_defaults_of_a_key_store_refuse_committed_keys() {
+        struct Plain(ToyStore<8>);
+        impl PairwiseRoots for Plain {
+            fn cluster(&self) -> u8 {
+                self.0.cluster()
+            }
+            fn generation(&self) -> u32 {
+                self.0.generation()
+            }
+            fn node(&self) -> u16 {
+                self.0.node()
+            }
+            fn peers(&self) -> u64 {
+                self.0.peers()
+            }
+            fn derive(&mut self, peer: u16, parts: &[&[u8]], output: &mut [u8]) -> Result<()> {
+                self.0.derive(peer, parts, output)
+            }
+        }
+        impl MaskKeyStore for Plain {
+            fn generate_mask_key(
+                &mut self,
+                public_key: &mut [u8; ML_KEM_512_PUBLIC_KEY_BYTES],
+            ) -> Result<()> {
+                self.0.generate_mask_key(public_key)
+            }
+            fn mask_key_attempt(&self) -> u32 {
+                self.0.mask_key_attempt()
+            }
+            fn encapsulate_to(
+                &mut self,
+                peer: u16,
+                peer_public_key: &[u8; ML_KEM_512_PUBLIC_KEY_BYTES],
+                ciphertext: &mut [u8; ML_KEM_512_CIPHERTEXT_BYTES],
+            ) -> Result<()> {
+                self.0.encapsulate_to(peer, peer_public_key, ciphertext)
+            }
+            fn decapsulate_from(
+                &mut self,
+                peer: u16,
+                ciphertext: &[u8; ML_KEM_512_CIPHERTEXT_BYTES],
+            ) -> Result<()> {
+                self.0.decapsulate_from(peer, ciphertext)
+            }
+            fn stage_root(
+                &mut self,
+                peer: u16,
+                transcript: &Digest,
+                low: u16,
+                high: u16,
+            ) -> Result<()> {
+                self.0.stage_root(peer, transcript, low, high)
+            }
+            fn derive_staged(
+                &mut self,
+                peer: u16,
+                parts: &[&[u8]],
+                output: &mut [u8],
+            ) -> Result<()> {
+                self.0.derive_staged(peer, parts, output)
+            }
+            fn commit_roots(&mut self) -> Result<()> {
+                self.0.commit_roots()
+            }
+            fn discard_staged_roots(&mut self) -> Result<()> {
+                self.0.discard_staged_roots()
+            }
+            fn erase_mask_key(&mut self) -> Result<()> {
+                self.0.erase_mask_key()
+            }
+            fn mask_key_erased(&self) -> Result<bool> {
+                self.0.mask_key_erased()
+            }
+        }
+        let mut plain = Plain(ToyStore::new(1, 1, 2));
+        assert!(!plain.commits_mask_keys());
+        assert_eq!(
+            plain.mask_key_nonce(&mut [0u8; MASK_KEY_NONCE_BYTES]),
+            Err(Error::InvalidState)
+        );
+        assert_eq!(
+            plain.mask_key_path(&mut [0u8; 64]),
+            Err(Error::InvalidState)
+        );
+        assert_eq!(plain.retire_mask_key(), Err(Error::InvalidState));
+        assert_eq!(plain.mask_key_retired(), Ok(false));
+        // With a certificate that commits it does not begin; with one that
+        // does not, it signs as before.
+        let mut directory = ToyDirectory::new(N as u16);
+        directory.committed = 0b0010;
+        let mut advert = [0u8; MASK_KEY_ADVERT_BYTES];
+        let mut signer = ToySigner(2, None);
+        assert_eq!(
+            SensorMaskKeys::<8>::begin(&directory, &mut plain, &mut signer, &mut advert).err(),
+            Some(Error::InvalidState)
+        );
+        directory.committed = 0;
+        let (_, len) =
+            SensorMaskKeys::<8>::begin(&directory, &mut plain, &mut signer, &mut advert).unwrap();
+        assert_eq!(len, ADVERT);
     }
 
     /// A bundle signed in an earlier attempt is refused by a committed

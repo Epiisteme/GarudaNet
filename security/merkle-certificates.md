@@ -89,8 +89,14 @@ device into an existing batch, which it can under signatures.
   withdrawn by removing its anchor from the devices and by the validity of
   its certificates. How signed anchors are distributed is left to the
   deployment.
-- **Revocation is unchanged.** A proof never expires on its own. The
-  certificate's validity window and the revocation list are what they were.
+- **Revocation is by list, and the list is by device identifier.** A proof
+  never expires on its own; the certificate's validity window and the
+  revocation list are what they were. Where clusters of a batch number
+  their sensors alike, an identifier names one device only within a
+  cluster, so a list is kept per cluster and a device revoked in one
+  cluster is not thereby refused by a device that judges by the batch's
+  anchor in another. Devices that judge by their cluster's anchor do not
+  meet the other cluster's certificates at all.
 - **No transparency.** Unlike the Merkle tree certificates being specified
   for the web PKI, there is no public log and no cosigner. The tree is a
   compression of the authority's signatures, not an audit mechanism.
@@ -359,3 +365,52 @@ peers encapsulated to.
 | A cluster given whole | `mask_keys::PeerDirectory::verified_cluster`, `merkle::subtree_root` | `SubtreeRoot`, `CertificateView::{leaf, digest}` |
 | Committed keys | `mask_keys::CommittedMaskKeys` (`resume`, `state`), `begin_committed`, `finish_committed` | `MaskKeyStore::{mask_key_nonce, mask_key_path, retire_mask_key, mask_key_retired}`, `PeerDirectory::key_commitment` |
 | Checking an advertised key | `merkle::KeyCommitment::verify` | `KeyCommitment::verify` |
+
+## Second review of the corrections
+
+A second AI-assisted review, in a session that was not given the author's
+conclusions, read the corrections above at commit `1e5830c`. It found no
+forged acceptance and no difference between host and core: the replay of an
+abandoned attempt is refused in 160 combinations of roster, committed and
+signing sensors and victim when the value drawn for the attempt is fresh,
+and transcripts, digests and leaves agree between the two implementations
+for every certificate form it tried. It found the following, corrected in
+the commit after `1e5830c`.
+
+- **A stale establishment kept its key.** On the host an establishment
+  holds a generation key of its own. One begun earlier could still
+  decapsulate after a later one had finished and retired the generation,
+  and a chain restored from the same state passed for the original, so
+  that finishing retired the copy and left the original able to rebuild
+  the key. An establishment now works only while it is the last one begun
+  on its chain and its generation is not retired, and it finishes only
+  with the chain instance it was begun on.
+- **The core took "committed" from the directory alone.** A store that held
+  committed keys under a directory reporting no commitment signed its
+  committed key and finished without retiring it. The store now states
+  whether it holds committed keys (`MaskKeyStore::commits_mask_keys`) and
+  `begin` refuses a store and a certificate that disagree.
+- **A restored chain was not checked.** `CommittedMaskKeys::resume` accepted
+  any seed at any position. It now requires the seed to be the one the
+  leaf at its position was made from, and `begin_committed` checks its own
+  advertisement as the core does.
+- **The value drawn for an attempt.** The protection against a replayed
+  attempt is exactly as good as that value is fresh, and the state machine
+  cannot test freshness. A value of zeros is now refused. A random source
+  that repeats after a reset reopens the replay; the health-tested source
+  is a platform assumption, and this is where it is load-bearing.
+- **Tests.** The framing of the evidence in the join transcript, the
+  refusing defaults of the key-store methods, and the duplicate-identifier
+  check of a cluster given whole had no test that could tell them from
+  their absence. They have now.
+
+Left as stated limitations: revocation where identifiers repeat (above);
+a store whose commit is not all or none can expose roots while `finish`
+reports an error, which is a fault of the store; and the host hashes the
+ML-KEM ciphertext into the join transcript without a length, which is
+unambiguous only because that length is fixed.
+
+A device persists the chain's state after `finish_committed` and before it
+uses the roots, so that the seed of the finished generation does not
+outlive it in storage.
+

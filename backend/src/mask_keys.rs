@@ -36,6 +36,10 @@
 //! sensor that has begun again.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+};
 use zeroize::Zeroize;
 
 use crate::{
@@ -249,6 +253,20 @@ pub struct CommittedMaskKeys {
     /// Generations retired so far; `seed` belongs to the next one.
     position: u32,
     seed: Seed,
+    /// What the establishments begun on this chain watch.
+    live: Arc<ChainLive>,
+}
+
+/// The state of a chain that an establishment begun on it can see: how
+/// many establishments were begun, and how many generations are retired.
+/// An establishment holds a generation key of its own, so without this a
+/// stale one could go on decapsulating after the chain had moved on. It
+/// works only while it is the last one begun and its generation is not
+/// retired, and it finishes only with the very chain it was begun on.
+#[derive(Debug)]
+struct ChainLive {
+    begun: AtomicU32,
+    retired: AtomicU32,
 }
 
 fn generation_key(seed: &Seed) -> MlKem512GenerationKey {
@@ -310,6 +328,10 @@ impl CommittedMaskKeys {
             tree: MerkleTree::build(height, &leaves)?,
             position: 0,
             seed,
+            live: Arc::new(ChainLive {
+                begun: AtomicU32::new(0),
+                retired: AtomicU32::new(0),
+            }),
         })
     }
 
@@ -338,12 +360,29 @@ impl CommittedMaskKeys {
                 "committed generations do not fit the tree or the counter",
             ));
         }
+        // The seed must be the one the leaf at its position was made from:
+        // a seed declared at another position would advertise keys no peer
+        // accepts, and moving on from it would destroy seeds for nothing.
+        if u64::from(position) < 1u64 << height {
+            let expected = KeyCommitment::key_leaf(
+                node,
+                first_generation + position,
+                &generation_key(&seed).public_key_bytes()?,
+            );
+            if leaves[position as usize] != expected {
+                return Err(Error::Authentication);
+            }
+        }
         Ok(Self {
             node,
             first_generation,
             tree,
             position,
             seed,
+            live: Arc::new(ChainLive {
+                begun: AtomicU32::new(0),
+                retired: AtomicU32::new(position),
+            }),
         })
     }
 
@@ -385,6 +424,7 @@ impl CommittedMaskKeys {
         self.seed.zeroize();
         self.seed = next;
         self.position += 1;
+        self.live.retired.store(self.position, Ordering::SeqCst);
     }
 
     /// Moves the chain to `generation`, destroying the seeds of the
@@ -702,6 +742,10 @@ pub struct MaskKeySetup {
     committed: Option<KeyCommitment>,
     /// The value drawn for this attempt; empty for a signed key.
     own_nonce: Vec<u8>,
+    /// For a committed key: the chain's shared state, the number of this
+    /// establishment among those begun on the chain, and the position of
+    /// its generation.
+    live: Option<(Arc<ChainLive>, u32, u32)>,
 }
 
 impl MaskKeySetup {
@@ -737,6 +781,7 @@ impl MaskKeySetup {
                 encapsulated: false,
                 committed,
                 own_nonce,
+                live: None,
             },
             advert,
         ))
@@ -794,6 +839,12 @@ impl MaskKeySetup {
             return Err(Error::Authentication);
         }
         let (key, path) = keys.key(generation)?;
+        // What a peer will check, checked here first.
+        let commitment = keys.commitment();
+        let index = commitment.index_of(generation).ok_or(Error::InvalidState)?;
+        if !commitment.verify(id, generation, &key.public_key_bytes()?, &path) {
+            return Err(Error::InvalidState);
+        }
         let mut nonce = vec![0u8; ATTEMPT_NONCE_BYTES];
         os_random(&mut nonce)?;
         let (setup, mut advert) = Self::start(
@@ -807,6 +858,11 @@ impl MaskKeySetup {
         )?;
         nonce.extend_from_slice(&path);
         advert.signature = nonce;
+        // From here on every establishment begun earlier on this chain is
+        // stale.
+        let number = keys.live.begun.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut setup = setup;
+        setup.live = Some((Arc::clone(&keys.live), number, index));
         Ok((setup, advert))
     }
 
@@ -817,6 +873,7 @@ impl MaskKeySetup {
         adverts: &[MaskKeyAdvert],
         directory: &PeerDirectory,
     ) -> Result<()> {
+        self.check_live()?;
         if self.advert_digest.is_some() {
             return Err(Error::InvalidState);
         }
@@ -927,6 +984,7 @@ impl MaskKeySetup {
         directory: &PeerDirectory,
         identity: &impl AttestationSigner,
     ) -> Result<MaskKeyBundle> {
+        self.check_live()?;
         let advert_digest = self.advert_digest.ok_or(Error::InvalidState)?;
         if self.encapsulated {
             return Err(Error::InvalidState);
@@ -969,6 +1027,7 @@ impl MaskKeySetup {
         delivery: &MaskKeyDelivery,
         directory: &PeerDirectory,
     ) -> Result<MaskKeyConfirm> {
+        self.check_live()?;
         let advert_digest = self.advert_digest.ok_or(Error::InvalidState)?;
         if delivery.cluster != self.cluster
             || delivery.generation != self.generation
@@ -1019,6 +1078,7 @@ impl MaskKeySetup {
 
     /// Verifies key confirmation from a higher-numbered peer.
     pub fn accept_confirm(&mut self, confirm: &MaskKeyConfirm) -> Result<()> {
+        self.check_live()?;
         if confirm.cluster != self.cluster
             || confirm.generation != self.generation
             || confirm.recipient != self.id
@@ -1035,6 +1095,20 @@ impl MaskKeySetup {
         }
         self.awaiting_confirm.remove(&confirm.sender);
         Ok(())
+    }
+
+    /// A committed establishment works only while it is the last one begun
+    /// on its chain and its generation is not retired.
+    fn check_live(&self) -> Result<()> {
+        match &self.live {
+            Some((live, number, index))
+                if live.begun.load(Ordering::SeqCst) != *number
+                    || live.retired.load(Ordering::SeqCst) > *index =>
+            {
+                Err(Error::InvalidState)
+            }
+            _ => Ok(()),
+        }
     }
 
     fn is_complete(&self) -> bool {
@@ -1067,18 +1141,28 @@ impl MaskKeySetup {
 
     /// Completes an establishment begun with
     /// [`begin_committed`](Self::begin_committed). `keys` must be the chain
-    /// the generation key was taken from, and the generation must not have
-    /// been retired yet: of several establishments begun for one
-    /// generation, one finishes. The chain is moved past the generation and
+    /// instance it was begun on, the establishment must be the last one
+    /// begun on that chain, and the generation must not have been retired.
+    /// A device persists the chain's [`state`](CommittedMaskKeys::state)
+    /// after this call and before it uses the roots, so that the seed of
+    /// the finished generation does not outlive it in storage. The chain is moved past the generation and
     /// the generation key is destroyed before the roots are returned.
     pub fn finish_committed(mut self, keys: &mut CommittedMaskKeys) -> Result<PairwiseRoots> {
-        if keys.node() != self.id
+        // The chain must be the very one this establishment was begun on,
+        // not another with the same commitment such as a restored copy.
+        let same_chain = self
+            .live
+            .as_ref()
+            .is_some_and(|(live, _, _)| Arc::ptr_eq(live, &keys.live));
+        if !same_chain
+            || keys.node() != self.id
             || self.committed != Some(keys.commitment())
             || keys.is_retired(self.generation)
             || !self.is_complete()
         {
             return Err(Error::InvalidState);
         }
+        self.check_live()?;
         keys.retire(self.generation)?;
         self.release_roots()
     }
@@ -2331,34 +2415,102 @@ mod tests {
         assert_eq!(cluster.keys[&2].remaining(), 8);
     }
 
-    /// A committed establishment finishes only with the chain its key came
-    /// from, and of several establishments of one generation one finishes.
+    /// A committed establishment finishes only with the chain instance it
+    /// was begun on, and only while it is the last one begun on it.
     #[test]
     fn finish_is_bound_to_the_chain_and_to_one_establishment() {
         let mut cluster = committed_cluster(&[1, 2], &[1], 4);
-        // Another chain for the same sensor: the real chain would stay
-        // where it is and could rebuild the key.
+        // Another chain for the same sensor.
         let mut other = CommittedMaskKeys::generate(1, 4, 3).unwrap();
         let (one, _) = complete_pair(&mut cluster, 4);
         assert_eq!(
             one.finish_committed(&mut other).err(),
             Some(Error::InvalidState)
         );
-        assert_eq!((other.remaining(), cluster.keys[&1].remaining()), (8, 8));
-        // Two complete establishments of generation 4. The first to finish
-        // retires the generation; the second yields nothing.
+        // A copy of the right chain, restored from its state: retiring the
+        // copy would leave the original able to rebuild the key.
+        let (position, seed, leaves) = cluster.keys[&1].state();
+        let mut copy = CommittedMaskKeys::resume(1, 4, 3, position, seed, leaves).unwrap();
+        assert_eq!(copy.commitment(), cluster.keys[&1].commitment());
+        let (one, _) = complete_pair(&mut cluster, 4);
+        assert_eq!(
+            one.finish_committed(&mut copy).err(),
+            Some(Error::InvalidState)
+        );
+        assert!(!copy.is_retired(4) && !cluster.keys[&1].is_retired(4));
+        // Two complete establishments of generation 4. Beginning the second
+        // made the first stale: it yields nothing, and the second retires
+        // the generation.
         let (first, _) = complete_pair(&mut cluster, 4);
         let (second, _) = complete_pair(&mut cluster, 4);
         let chain = cluster.keys.get_mut(&1).unwrap();
-        assert!(!chain.is_retired(4));
-        first.finish_committed(chain).unwrap();
-        assert!(chain.is_retired(4) && !chain.is_retired(5));
-        assert!(chain.is_retired(3) && chain.is_retired(12));
         assert_eq!(
-            second.finish_committed(chain).err(),
+            first.finish_committed(chain).err(),
             Some(Error::InvalidState)
         );
+        assert!(!chain.is_retired(4));
+        second.finish_committed(chain).unwrap();
+        assert!(chain.is_retired(4) && !chain.is_retired(5));
+        assert!(chain.is_retired(3) && chain.is_retired(12));
         assert_eq!(chain.remaining(), 7);
+    }
+
+    /// An establishment holds a generation key of its own. Once a later one
+    /// is begun on the chain, or the generation is retired, it can no
+    /// longer decapsulate, encapsulate or confirm with it.
+    #[test]
+    fn a_stale_establishment_cannot_use_its_key() {
+        let mut cluster = committed_cluster(&[1, 2], &[1, 2], 4);
+        let begin = |cluster: &mut Committed, id: NodeId| {
+            MaskKeySetup::begin_committed(
+                id,
+                1,
+                4,
+                &cluster.directory,
+                cluster.keys.get_mut(&id).unwrap(),
+            )
+            .unwrap()
+        };
+        let (mut one, advert_one) = begin(&mut cluster, 1);
+        let (mut two, advert_two) = begin(&mut cluster, 2);
+        let adverts = [advert_one, advert_two];
+        one.accept_adverts(&adverts, &cluster.directory).unwrap();
+        two.accept_adverts(&adverts, &cluster.directory).unwrap();
+        let bundle = one
+            .encapsulate(&cluster.directory, &cluster.identities[&1])
+            .unwrap();
+        let delivery = bundle.deliveries().remove(0);
+        // Sensor 2 begins again: its earlier establishment is stale.
+        let (mut newer, _) = begin(&mut cluster, 2);
+        assert_eq!(
+            two.accept_delivery(&delivery, &cluster.directory).err(),
+            Some(Error::InvalidState)
+        );
+        assert_eq!(
+            two.accept_adverts(&adverts, &cluster.directory).err(),
+            Some(Error::InvalidState)
+        );
+        // The newer one works until its generation is retired from under it.
+        newer.accept_adverts(&adverts, &cluster.directory).err();
+        cluster.keys.get_mut(&2).unwrap().retire(4).unwrap();
+        assert_eq!(
+            newer.accept_delivery(&delivery, &cluster.directory).err(),
+            Some(Error::InvalidState)
+        );
+        assert_eq!(
+            newer
+                .encapsulate(&cluster.directory, &cluster.identities[&2])
+                .err(),
+            Some(Error::InvalidState)
+        );
+        // A signing sensor's establishment is not affected by any of this.
+        let signing = committed_cluster(&[1, 2], &[], 4);
+        let (mut plain, advert) =
+            MaskKeySetup::begin(1, 1, 4, &signing.directory, &signing.identities[&1]).unwrap();
+        assert_eq!(
+            plain.accept_adverts(&[advert], &signing.directory).err(),
+            Some(Error::RosterMismatch)
+        );
     }
 
     /// A device restores its chain from the current seed, its position and
@@ -2395,6 +2547,15 @@ mod tests {
         assert!(CommittedMaskKeys::resume(5, 100, 3, 3, seed, &leaves[..7]).is_err());
         assert!(CommittedMaskKeys::resume(5, 100, 3, 9, seed, &leaves).is_err());
         assert!(CommittedMaskKeys::resume(0, 100, 3, 3, seed, &leaves).is_err());
+        // A seed that is not the one of the declared position: the first
+        // seed declared at position 3, the current one at position 4, an
+        // arbitrary one.
+        for (position, wrong) in [(3, [7u8; 32]), (4, seed), (3, [9u8; 32])] {
+            assert_eq!(
+                CommittedMaskKeys::resume(5, 100, 3, position, wrong, &leaves).err(),
+                Some(Error::Authentication)
+            );
+        }
         let exhausted = CommittedMaskKeys::resume(5, 100, 3, 8, seed, &leaves).unwrap();
         assert_eq!(exhausted.remaining(), 0);
         assert!(exhausted.is_retired(107));
@@ -2628,6 +2789,41 @@ mod tests {
         let mut flood = good.clone();
         flood.resize(9, ClusterLeaf::Other([0; 32]));
         assert_eq!(check(flood, &none).err(), Some(Error::Authentication));
+        // A subtree height one too large spans two clusters that number
+        // their sensors alike: the two certificates of one identifier are
+        // refused together.
+        let pair = |tag: u8| -> Vec<DeviceCertificate> {
+            (1..=2)
+                .map(|id| {
+                    let mut certificate = unissued_certificate(
+                        id,
+                        DeviceRole::Sensor,
+                        0,
+                        100,
+                        &MlDsa44Identity::generate(),
+                        None,
+                    );
+                    certificate.valid_until = 100 + u32::from(tag);
+                    certificate
+                })
+                .collect()
+        };
+        let mut clusters = vec![pair(0), pair(1)];
+        let batch = issue_clustered_certificates(3, 1, &mut clusters).unwrap();
+        let own = &clusters[0][0];
+        let too_high = batch
+            .cluster_anchor(&own.signing_bytes(), &own.pa_signature, 2)
+            .unwrap();
+        let spanning: Vec<ClusterLeaf> = clusters
+            .iter()
+            .flatten()
+            .cloned()
+            .map(ClusterLeaf::Certificate)
+            .collect();
+        assert_eq!(
+            PeerDirectory::verified_cluster(spanning, 1, &none, &too_high).err(),
+            Some(Error::DuplicateId)
+        );
         // A roster needs two sensors.
         let lone: Vec<ClusterLeaf> = good
             .iter()
